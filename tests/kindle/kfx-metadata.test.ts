@@ -1,4 +1,4 @@
-import { automaticTitle, searchOpenLibrary } from "../../client/src/kindle/book-identification";
+import { automaticTitle, searchOpenLibrary, searchTitlePage, titleQuery } from "../../client/src/kindle/book-identification";
 import { describe, expect, it, vi } from "vitest";
 import {
   KindleKfxMetadataError,
@@ -201,9 +201,35 @@ describe("device book identification", () => {
       expect(send).toHaveBeenCalledTimes(1);
       const [url, options] = send.mock.calls[0]!;
       expect(url.origin + url.pathname).toBe("https://openlibrary.org/search.json");
-      expect(Object.fromEntries(url.searchParams)).toEqual({ title: "A Work", fields: "title,author_name", limit: "5" });
+      expect(Object.fromEntries(url.searchParams)).toEqual({ q: "title:(work*)", fields: "title,author_name,first_publish_year", limit: "20", page: "1" });
       expect(options).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("allows partial titles and broader words without adding another provider field", () => {
+    expect(titleQuery("Pride and Preju")).toBe("title:(pride AND preju*)");
+    expect(titleQuery("Pride and Preju", true)).toBe("title:(pride OR preju*)");
+    expect(titleQuery("Title: A test (author:someone)")).toBe("title:(title AND test AND author AND someone*)");
+    expect(titleQuery("It")).toBe("title:(it)");
+    expect(titleQuery("id_amazon:B012345678")).toBeUndefined();
+    expect(titleQuery("/documents/private")).toBeUndefined();
+    expect(titleQuery("!?*")).toBeUndefined();
+  });
+
+  it("paginates and keeps the publication year in otherwise identical results", async () => {
+    vi.useFakeTimers();
+    const docs = Array.from({ length: 20 }, (_, i) => ({ title: "A Work", first_publish_year: 1900 + i, author_name: ["Author"] }));
+    const send = vi.fn(async (_url: URL) => Response.json({ docs, numFound: 42 }));
+    vi.stubGlobal("fetch", send);
+    try {
+      const pending = searchTitlePage("A Work", new AbortController().signal, 2);
+      await vi.advanceTimersByTimeAsync(1200);
+      const page = await pending;
+      expect(page.books).toHaveLength(20);
+      expect(page.books[1]?.year).toBe(1901);
+      expect(page.more).toBe(true);
+      expect(send.mock.calls[0]![0].searchParams.get("page")).toBe("2");
+    } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
   });
 
   it("offers conflicting titles for review without reporting parsed metadata", () => {

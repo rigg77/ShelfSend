@@ -729,8 +729,10 @@ export class AppController {
       onDeviceBookAction: (request) => {
         const session = this.#identification;
         if (!session || this.#hardwareBusy || this.#state.catalogInventoryState !== "ready"
-          || !this.#connection || this.#connection.closed || session.inventory !== this.#rawCatalogInventory) return;
-        if (session.choose(request)) void this.#queueConnectedCatalogReconciliation();
+          || !this.#connection || this.#connection.closed || session.inventory !== this.#rawCatalogInventory) return false;
+        const changed = session.choose(request);
+        if (changed) void this.#queueConnectedCatalogReconciliation();
+        return changed;
       },
       onKoboConnect: () => this.connectKobo(),
       onKoboDisconnect: () => this.disconnectKobo(),

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { editDeviceMetadata } from "../../client/src/device-metadata-editor";
 import { KindleIdentification } from "../../client/src/kindle/book-identification";
 import { webcrypto } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
@@ -1271,5 +1272,88 @@ describe("catalog/Kindle reconciliation", () => {
 
     expect(result.statuses.get("book-absent")).toBe("not-on-kindle");
     expect(result.statusCountsByProfile.get("profile-a")?.notOnKindle).toBe(1);
+  });
+});
+
+describe("Kindle metadata editor", () => {
+  const a = { title: "A Work", authors: ["A Writer"], source: "Open Library" as const, year: 1910 };
+  const b = { ...a, title: "Another Work", year: 1940 };
+  const setup = (lookup: Parameters<typeof editDeviceMetadata>[1]) => {
+    const approve = vi.fn(() => true);
+    const editor = editDeviceMetadata({ id: "item", filename: "unreadable.azw3", review: {
+      token: 41, state: "missing", choices: [],
+    }, current: () => true, approve, closed: vi.fn() }, lookup);
+    const el = document.querySelector<HTMLDialogElement>(".device-metadata-editor")!;
+    function input(selector: string, text: string) {
+      const node = el.querySelector<HTMLInputElement>(selector)!;
+      node.value = text;
+      node.dispatchEvent(new Event("input"));
+    }
+    const click = (selector: string) => el.querySelector<HTMLButtonElement>(selector)!.click();
+    return { el, editor, approve, input, click };
+  };
+
+  it("debounces typing and ignores stale results, including after a rescan", async () => {
+    vi.useFakeTimers();
+    let first!: (value: { books: typeof a[]; more: boolean }) => void;
+    const lookup = vi.fn().mockImplementationOnce(() => new Promise((r) => { first = r; }))
+      .mockResolvedValueOnce({ books: [b], more: false });
+    const { editor, el, approve, input } = setup(lookup);
+    try {
+      input("#device-query","wor");
+      await vi.advanceTimersByTimeAsync(330);
+      input("#device-query","work");
+      await vi.advanceTimersByTimeAsync(400);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      input("#device-query","another work");
+      expect(lookup.mock.calls[0]![1].aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(400);
+      first({ books: [a], more: false });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(el.querySelector(".device-choices")?.textContent).toContain("Another Work");
+      expect(el.querySelector(".device-choices")?.textContent).not.toContain("1910");
+      editor.update({ token: 42, state: "missing", choices: [] });
+      expect(el.isConnected).toBe(false);
+      expect(approve).not.toHaveBeenCalled();
+    } finally { editor.close(); vi.useRealTimers(); }
+  });
+
+  it("supports more results, broadening and local edits before approval", async () => {
+    vi.useFakeTimers();
+    const lookup = vi.fn().mockResolvedValueOnce({ books: [a], more: true })
+      .mockResolvedValueOnce({ books: [a,b], more: false }).mockResolvedValueOnce({ books: [b], more: false });
+    const { editor, el, approve, input, click } = setup(lookup);
+    try {
+      input("#device-query", "another work");
+      await vi.advanceTimersByTimeAsync(401);
+      click(".more");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lookup.mock.calls[1]?.[2]).toBe(2);
+      expect(el.querySelectorAll(".metadata-candidate-card")).toHaveLength(2);
+      click(".broaden");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lookup.mock.calls[2]!.slice(2)).toEqual([1, true]);
+      click(".metadata-candidate-card");
+      input("#device-authors", "A Writer\nB Writer");
+      expect(approve).not.toHaveBeenCalled();
+      click(".primary");
+      expect(approve).toHaveBeenCalledWith({ title: "Another Work", source: "Manual", authors: ["A Writer", "B Writer"] });
+      expect(lookup).toHaveBeenCalledTimes(3);
+    } finally { editor.close(); vi.useRealTimers(); }
+  });
+
+  it("keeps manual edits offline, escapes text and discards canceled drafts", () => {
+    const lookup = vi.fn();
+    const { editor, el, approve, input, click } = setup(lookup);
+    try {
+      editor.update({ token: 41, state: "review", choices: [{ ...a, title: "<img src=other>" }] });
+      expect(el.querySelector("img")).toBeNull();
+      click(".metadata-candidate-card");
+      input("#device-title", "A correction");
+      click(".cancel");
+      expect(approve).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(el.isConnected).toBe(false);
+    } finally { editor.close(); }
   });
 });

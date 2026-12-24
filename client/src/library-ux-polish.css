@@ -412,3 +412,44 @@
   .library-app-shell .metadata-candidate-controls { grid-template-columns: 1fr; }
   .library-app-shell .metadata-candidate-card { align-items: flex-start; flex-direction: column; }
 }
+
+/* Device metadata shares the catalog editor's header, candidates and controls.
+   Its dialog stays mounted as other inventory rows finish in the background. */
+dialog.library-app-shell.device-metadata-editor {
+  width: min(920px, calc(100vw - 32px)); max-width: none; max-height: 92dvh; margin: auto;
+  padding: 0; color: var(--text); background: var(--surface); overflow: auto;
+  box-shadow: 0 24px 100px #0004; overscroll-behavior: contain;
+}
+.device-metadata-editor::backdrop { background: #081a1daa; }
+.device-metadata-editor .metadata-editor-head { padding: 22px 58px 18px 24px; background: var(--surface); border-color: var(--border); }
+.device-metadata-editor .metadata-editor-head h2 { font-size: 24px; margin-top: 6px; color: var(--text); }
+.device-metadata-editor #device-filename { overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; color: var(--muted); }
+.device-editor-body { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr); }
+.device-editor-body > section { padding: 22px 24px; min-width: 0; }
+.device-editor-body label { font-size: 13px; font-weight: 650; display: block; margin-bottom: 6px; }
+.device-metadata-editor .device-search > div { display: flex; gap: 8px; }
+.device-metadata-editor .device-search button { flex: none; min-width: 42px; }
+.device-metadata-editor [hidden] { display: none !important; }
+.device-metadata-editor :is(input,textarea) { background: var(--surface); color: var(--text); width: 100%; padding: 11px; min-width: 0; font: inherit; border: 1px solid var(--border-strong); border-radius: 9px; }
+.device-metadata-editor :focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.device-result-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 52px; color: var(--muted); font-size: 12px; }
+.device-metadata-editor .broaden { padding: 6px; font-size: 12px; flex: none; color: var(--green); background: transparent; border: none; }
+.device-choices { display: grid; gap: 7px; max-height: min(36vh, 340px); overflow: auto; padding: 4px; }
+.device-metadata-editor .device-choices .metadata-candidate-card { display: grid; gap: 4px; width: 100%; text-align: left; color: var(--text); background: var(--surface); padding: 12px 14px; border: 1px solid var(--border); }
+.device-metadata-editor .device-choices button:is(:hover,[aria-pressed=true]) { background: var(--green-soft); border-color: var(--green); }
+.device-metadata-editor .more { margin-top: 10px; width: 100%; }
+.device-draft { background: var(--surface-soft); border-left: 1px solid var(--border); }
+.device-draft h3 { margin: 0; font-size: 16px; }
+.device-draft p { margin: 5px 0 16px; }
+.device-draft :is(input,textarea) { margin-bottom: 16px; resize: vertical; }
+.device-draft small, .device-draft label span, .device-draft p, .device-choices small { color: var(--muted); font-size: 12px; font-weight: 400; }
+.device-draft p.device-error { color: light-dark(#912121,#ffbbbb); }
+.device-metadata-editor .metadata-editor-footer { display: flex; flex-wrap: wrap; gap: 10px; padding: 16px 24px; border-color: var(--border); background: var(--surface); color: var(--muted); }
+.device-metadata-editor .metadata-editor-footer span { flex: 1 1 180px; font-size: 12px; }
+@media (max-width: 680px) {
+  .device-editor-body { grid-template-columns: 1fr; }
+  .device-editor-body > section { padding: 16px; }
+  .device-draft { border: none; }
+  .device-choices { max-height: 25dvh; }
+  .device-metadata-editor .metadata-editor-footer { padding: 14px; }
+}

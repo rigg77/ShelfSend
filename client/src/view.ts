@@ -1,3 +1,4 @@
+import { editDeviceMetadata, type DeviceEditor } from "./device-metadata-editor";
 import type { DebugLog } from "./log";
 import { isKoboReader, type CatalogKoboState } from "./reader-ui";
 import { bindReaderConnectionMenu } from "./reader-connection-menu";
@@ -52,7 +53,7 @@ import {
 } from "./state";
 
 export interface AppViewHandlers {
-  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction) => void;
+  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction) => boolean;
   readonly onKindleCoverRequested?: (itemId: string) => Promise<KindleBookCover | undefined>;
   readonly onKoboConnect?: () => void | Promise<void>;
   readonly onKoboDisconnect?: () => void | Promise<void>;
@@ -327,6 +328,7 @@ function renderProfile(state: AppState, draft: TargetProfile): string {
 
 export class AppView {
   readonly #root: HTMLElement;
+  #deviceEditor?: DeviceEditor;
   readonly #handlers: AppViewHandlers;
   readonly #debugLog: DebugLog;
   readonly #catalog: CatalogBrowser;
@@ -499,6 +501,8 @@ export class AppView {
     if (this.#disposed) return;
     const previous = this.#state;
     this.#state = state;
+    if (state.device.kind !== "ready" || state.catalogInventoryState !== "ready"
+        || this.#catalog.snapshot.filters.view !== "on-kindle" || isKoboReader(this.#catalog.snapshot)) this.#deviceEditor?.close();
     this.refreshKindleCovers();
     if (this.#publicationDepth > 0) {
       this.#publicationPending = true;
@@ -665,6 +669,7 @@ export class AppView {
 
   dispose(): void {
     this.#disposed = true;
+    this.#deviceEditor?.close();
     this.#kindleCovers.dispose();
     for (const cleanup of this.#viewCleanup.splice(0)) cleanup();
     this.#readerMenuCleanup?.();
@@ -1191,18 +1196,28 @@ export class AppView {
       const review = this.#catalog.snapshot.deviceBookReviews?.get(id);
       if (!review || review.token !== Number(button.dataset.token)) return;
       const token = review.token;
-      if (action === "approve") {
-        const index = Number(button.dataset.index);
-        if (review.choices[index]) this.#handlers.onDeviceBookAction?.({ id, token, action, index });
-      } else if (action === "undo" || action === "dismiss") {
+      if (action === "undo" || action === "dismiss") {
         this.#handlers.onDeviceBookAction?.({ id, token, action });
-      } else if (action === "manual" || action === "search") {
-        const title = window.prompt(action === "search" ? "Search Open Library by book title" : "Title shown on the Kindle")?.trim();
-        if (!title || title.length > (action === "manual" ? 300 : 160)) return;
-        const author = action === "manual" ? window.prompt("Author shown on the Kindle")?.trim() : undefined;
-        if (action === "manual" && (!author || author.length > 160)) return;
-        this.#handlers.onDeviceBookAction?.({ id, token, action, title, author });
+        return;
       }
+      const item = this.#catalog.snapshot.kindleInventory?.items.find((entry) => entry.id === id);
+      if (!item || !this.deviceTitleSearch || this.#deviceEditor) return;
+      this.#deviceEditor = editDeviceMetadata({
+        id, filename: item.filename, review, manual: action === "manual",
+        current: () => !this.#disposed && this.#state.device.kind === "ready"
+          && this.#state.catalogInventoryState === "ready"
+          && this.#catalog.snapshot.filters.view === "on-kindle"
+          && this.#catalog.snapshot.deviceBookReviews?.get(id)?.token === token,
+        approve: (book) => this.#handlers.onDeviceBookAction?.({ id, token, action: "identify", book }) === true,
+        closed: () => {
+          this.#deviceEditor = undefined;
+          window.queueMicrotask(() => {
+            const row = [...this.#root.querySelectorAll<HTMLElement>("[data-kindle-object-id]")]
+              .find((el) => el.dataset.kindleObjectId === id);
+            row?.querySelector<HTMLButtonElement>("[data-device-book-action]")?.focus({ preventScroll: true });
+          });
+        },
+      });
     }));
     scope.querySelector<HTMLButtonElement>('button[data-ui-action="continue-kindle-scan"]')?.addEventListener("click", () => {
       if (this.#catalog.snapshot.sendBusy || this.#catalog.snapshot.bulkActionBusy) return;
@@ -2300,6 +2315,11 @@ export class AppView {
   }
 
   setDeviceBookReviews(reviews?: ReadonlyMap<string, import("./kindle/book-identification").DeviceBookReview>): void {
+    if (this.#deviceEditor) {
+      const entry = reviews?.get(this.#deviceEditor.id);
+      if (entry) this.#deviceEditor.update(entry);
+      else this.#deviceEditor.close();
+    }
     this.#catalog.setDeviceBookReviews(reviews);
   }
 

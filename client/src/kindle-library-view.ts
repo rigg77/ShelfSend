@@ -59,23 +59,21 @@ function renderFilenameReview(item: CatalogKindleInventoryItem, profileId: strin
 type DeviceBookReview = import("./kindle/book-identification").DeviceBookReview;
 
 function renderDeviceBookReview(review: DeviceBookReview): string {
-  const button = (action: string, label: string, index?: number) =>
-    `<button type="button" data-device-book-action="${action}" data-token="${review.token}"${index === undefined ? "" : ' data-index="' + index + '"'}>${label}</button>`;
+  const button = (action: string, label: string) =>
+    `<button type="button" data-device-book-action="${action}" data-token="${review.token}">${label}</button>`;
   if (review.approved) {
     return `<div class="kindle-identify"><strong>Identified by you</strong> · ${review.remembered ? "Saved in this browser" : "This scan only"}
-      ${button("undo", "Undo")}</div>`;
+      <div class="kindle-identify-actions">${button("search", "Edit metadata")}${button("undo", "Undo")}</div></div>`;
   }
   const text = review.state === "pending" ? "Searching Open Library…"
-    : review.state === "failed" ? "Open Library is unavailable. Try again or enter details."
-    : review.state === "review" ? "Which book is this?"
+    : review.state === "failed" ? "Open Library unavailable"
+    : review.state === "review" ? "Suggested matches"
     : review.state === "dismissed" ? "Suggestions dismissed" : "No match yet";
-  const candidates = review.choices.map((book, index) =>
-    `<div class="kindle-identify-option"><small>${escapeHtml(book.source)}</small>
-      <p>${escapeHtml(book.title)} · ${escapeHtml(book.authors.join(", "))}</p>
-      ${button("approve", 'Approve<span class="sr-only"> ' + escapeHtml(book.title) + '</span>', index)}</div>`).join("");
-  return `<div class="kindle-identify"><strong>${text}</strong>${review.storageWarning ? "<p>Undo applies only to this scan. Browser storage is unavailable.</p>" : ""}${candidates}
-    <div class="kindle-identify-actions">${candidates ? button("dismiss", "None of these") : ""}
-      ${button("search", "Search by title")}${button("manual", "Enter manually")}</div></div>`;
+  const first = review.choices[0];
+  return `<div class="kindle-identify"><strong>${text}</strong>${review.storageWarning ? "<p>Undo applies only to this scan. Browser storage is unavailable.</p>" : ""}
+    ${first ? `<p>${escapeHtml(first.title)} · ${escapeHtml(first.authors.join(", "))}</p>` : ""}
+    <div class="kindle-identify-actions">${button("search", first ? "Review metadata" : "Search by title")}
+      ${first ? button("dismiss", "Dismiss") : button("manual", "Enter manually")}</div></div>`;
 }
 
 function renderDuplicatePrompt(item: CatalogKindleInventoryItem, profileId?: string): string {
@@ -197,7 +195,7 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
     const list = Array.from(reviews.values());
     const count = (state: DeviceBookReview["state"]) => list.filter((r) => r.state === state).length;
     notices.push(`Book identification · ${count("approved")} approved of ${list.length}, ${count("review")} to review, ${count("pending")} searching. `
-      + "Open Library searches use titles only. Choose Search by title to try again. Only your approvals count.");
+      + "Open Library searches use titles only. Open the metadata editor to search and approve a match. Only your approvals count.");
   }
   if (deferred && scanButton && status === "complete") {
     notices.push(`${deferred} KFX ${deferred === 1 ? "file was" : "files were"} deferred. Leave the Kindle connected and select Continue scan to check up to 128 MiB more. Files over 8 MiB still need separate metadata.`);
