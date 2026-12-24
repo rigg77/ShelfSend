@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it } from "vitest";
+import { KindleIdentification } from "../../client/src/kindle/book-identification";
+import { webcrypto } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
 import { reconcileCatalogIndexes, asLastSeenInventory } from "../../client/src/catalog-reconciliation";
 import { createKindleManualMatchDecisionStore, createManagedFilenameToken, type KindleInventorySnapshot } from "../../client/src/kindle";
 import type { CatalogMatchIndex } from "../../client/src/catalog-client";
@@ -971,6 +973,89 @@ describe("catalog/Kindle reconciliation", () => {
     const check = (input = snapshot, opts = options) => reconcileCatalogIndexes(catalog, input, opts);
     return { catalog, decisions, options, objects, snapshot, check };
   }
+
+  it("identifies a book outside the catalog only on approval and rechecks the device evidence", async () => {
+    const { catalog, snapshot, options, objects } = await kfxFixture();
+    const file = { ...objects[0]!, filename: "B012345678_EBOK.kfx" };
+    const current = { ...snapshot, objects: [file] };
+    const id = "mtp-00000064";
+    const lookup = vi.fn(async () => []);
+    const session = new KindleIdentification(current, vi.fn(), lookup);
+    const read = () => reconcileCatalogIndexes(catalog, current, { ...options, deviceBookIdentities: session.identities });
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      await session.prepare("a".repeat(64));
+      await session.run();
+      expect(lookup).not.toHaveBeenCalled();
+      const first = session.reviews.get(id)!;
+      expect(first.state).toBe("missing");
+      session.choose({ action: "manual", id, token: first.token, title: "Other title", author: "Another Author" });
+      expect(session.choose({ action: "approve", id, token: first.token, index: 0 })).toBe(false);
+      expect((await read()).statuses.get("two")).toBe("unknown");
+      expect(session.choose({ action: "approve", id, token: session.reviews.get(id)!.token, index: 0 })).toBe(true);
+      expect((await read()).inventory.items[0]).toMatchObject({ title: "Other title", match: "unmatched", manuallyMatched: true });
+      expect((await read()).statuses.get("two")).toBe("not-on-kindle");
+      expect(file.title).toBeUndefined();
+      for (const [device, size, expected] of [["a", file.size, true], ["a", 99, false], ["b", file.size, false]] as const) {
+        const refresh = new KindleIdentification({ ...snapshot, objects: [{ ...file, handle: 11, size }] }, vi.fn(), lookup);
+        await refresh.prepare(device.repeat(64));
+        expect(!!refresh.identities.get(11)).toBe(expected);
+      }
+      session.choose({ action: "undo", id, token: session.reviews.get(id)!.token });
+      expect((await read()).statuses.get("two")).toBe("unknown");
+    } finally { localStorage.removeItem("shelfsend.title-reviewed.v1"); vi.unstubAllGlobals(); }
+  });
+
+  it("separates title approval from duplicate decisions and only holds the affected queue entry", async () => {
+    const { catalog, snapshot, options, decisions } = await kfxFixture();
+    const deviceBookIdentities = new Map([[100, { title: "Meditations", authors: ["Marcus Aurelius"], source: "Manual" as const }]]);
+    const read = () => reconcileCatalogIndexes(catalog, snapshot, { ...options, deviceBookIdentities });
+    const first = await read();
+    expect(first.statuses.get("one")).toBe("possible");
+    expect(first.statuses.get("two")).toBe("not-on-kindle");
+    const evidence = [...first.manualMatchEvidence.values()][0]!;
+    expect(await decisions.remember(evidence, "same-book")).toBe(true);
+    expect((await read()).statuses.get("one")).toBe("confirmed");
+    expect(await decisions.remember(evidence, "not-this-book")).toBe(true);
+    expect((await read()).statuses.get("one")).toBe("not-on-kindle");
+    await decisions.forget(evidence);
+    expect((await read()).statuses.get("one")).toBe("possible");
+  });
+
+  it("supports unreadable non-KFX books and keeps incomplete scans blocked", async () => {
+    const { catalog, snapshot, options, objects } = await kfxFixture();
+    const other = { ...objects[0]!, filename: "Other.mobi", relativePath: "Other.mobi", bookMetadataState: "failed" as const };
+    const current = { ...snapshot, objects: [other], bookMetadata: { ...snapshot.bookMetadata!,
+      failedObjectCount: 1, skippedObjectCount: 0, truncated: false, truncationReasons: [] } };
+    const session = new KindleIdentification(current, vi.fn(), async () => []);
+    await session.prepare();
+    const id = "mtp-00000064";
+    session.choose({ action: "manual", id, token: session.reviews.get(id)!.token, title: "Other", author: "Writer" });
+    session.choose({ action: "approve", id, token: session.reviews.get(id)!.token, index: 0 });
+    const config = { ...options, deviceBookIdentities: session.identities };
+    expect((await reconcileCatalogIndexes(catalog, current, config)).statuses.get("two")).toBe("not-on-kindle");
+    for (const unsafe of [{ ...current, issueCount: 1 }, { ...current, status: "partial" as const },
+      { ...current, bookMetadata: { ...current.bookMetadata, truncationReasons: ["transport-failure" as const] } }]) {
+      expect((await reconcileCatalogIndexes(catalog, unsafe, config)).statuses.get("two")).not.toBe("not-on-kindle");
+    }
+  });
+
+  it("does not accept a late provider response after manual input", async () => {
+    const { snapshot } = await kfxFixture();
+    let finish!: () => void;
+    const waiting = new Promise<void>((r) => { finish = r; });
+    const lookup = vi.fn(async () => { await waiting; return []; });
+    const session = new KindleIdentification(snapshot, vi.fn(), lookup);
+    await session.prepare();
+    const running = session.run();
+    const id = "mtp-00000064";
+    session.choose({ action: "manual", id, token: session.reviews.get(id)!.token, title: "Other", author: "Writer" });
+    finish();
+    await running;
+    expect(session.reviews.get(id)!.choices[0]?.title).toBe("Other");
+    session.stop();
+    expect(session.choose({ action: "approve", id, token: session.reviews.get(id)!.token, index: 0 })).toBe(false);
+  });
 
   it("clears only a completely reviewed KFX gap and rechecks the exact live evidence after undo or reconnect", async () => {
     const { decisions, options, objects, snapshot, check } = await kfxFixture();

@@ -12,6 +12,7 @@ import type { KindleInventoryObject } from "./inventory";
 import {
   KFX_BOOK_DESCRIPTOR_LIMIT,
   KindleKfxMetadataError,
+  type KfxTitleChoices,
   type KindleKfxFormatDetail,
   type KindleKfxMetadataErrorCode,
   parseKindleKfxMetadata,
@@ -81,6 +82,7 @@ export type KindleKfxSidecarMetadataOutcome =
   | {
     readonly state: "failed";
     readonly reason: KindleKfxFailure;
+    readonly titleChoices?: KfxTitleChoices;
   }
   | {
     readonly state: "skipped";
@@ -336,6 +338,7 @@ export async function readKindleKfxSidecarMetadata(
     if (options.kfxOnly && !/\.kfx$/iu.test(book.filename)) continue;
     // Still check every supported extension for conflicting claims on the same sibling.
     const sidecar = siblingFor(book);
+    let titleChoices: KfxTitleChoices | undefined;
     const canTryBook = options.bookFallback && book.kind === "file" && !book.metadataAdjusted
       && book.protectionStatus === 0 && !book.managedToken && /\.kfx$/iu.test(book.filename) && book.associationType === 0
       && exactLeaf(book.filename) && !filenamesEqual(book.filename, "metadata.kfx");
@@ -395,7 +398,7 @@ export async function readKindleKfxSidecarMetadata(
       }
       readBytes += bytes.byteLength;
       stage = "metadata parse";
-      const parsed = parseKindleKfxMetadata(bytes, limits.parser);
+      const parsed = parseKindleKfxMetadata(bytes, limits.parser, (choices) => { titleChoices = choices; });
       if (canTryBook && !parsed.title && !parsed.authors.length && !parsed.identifiers.length) candidates.push(book);
       byBookHandle.set(book.handle, Object.freeze({
         state: "enriched",
@@ -407,7 +410,7 @@ export async function readKindleKfxSidecarMetadata(
       if (isAbort(error, operationOptions.signal)) throw error;
       if (isFatalTransportFailure(error)) throw error;
       const reason = error instanceof KindleKfxMetadataError ? error.detail ?? error.code : stage;
-      byBookHandle.set(book.handle, Object.freeze({ state: "failed", reason }));
+      byBookHandle.set(book.handle, Object.freeze({ state: "failed", reason, ...(titleChoices ? { titleChoices } : {}) }));
       if (canTryBook && (reason === "assets folder missing" || reason === "metadata.kfx missing"
         || reason === "metadata read" || (error instanceof KindleKfxMetadataError
           && error.code !== "KFX_METADATA_CONFLICT" && !error.code.endsWith("_LIMIT")))) {
@@ -507,6 +510,8 @@ export async function readKindleKfxSidecarMetadata(
       stage = "metadata parse";
       const metadata = parseKindleKfxMetadata(bytes, {
         ...limits.parser, maxInputBytes: maxBookBytes, maxEntities: limits.parser.maxEntities ?? KFX_BOOK_DESCRIPTOR_LIMIT,
+      }, (titleChoices) => {
+        byBookHandle.set(book.handle, Object.freeze({ state: "failed", reason: "conflicting titles", titleChoices }));
       });
       if (!usable(book, metadata)) {
         stage = "not enough metadata";

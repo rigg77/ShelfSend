@@ -52,6 +52,7 @@ import {
 } from "./state";
 
 export interface AppViewHandlers {
+  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction) => void;
   readonly onKindleCoverRequested?: (itemId: string) => Promise<KindleBookCover | undefined>;
   readonly onKoboConnect?: () => void | Promise<void>;
   readonly onKoboDisconnect?: () => void | Promise<void>;
@@ -1183,6 +1184,26 @@ export class AppView {
   }
 
   #bindCatalogResultActions(scope: ParentNode = this.#root): void {
+    scope.querySelectorAll<HTMLButtonElement>("button[data-device-book-action]").forEach((button) => button.addEventListener("click", () => {
+      const id = button.closest<HTMLElement>("[data-kindle-object-id]")?.dataset.kindleObjectId;
+      const action = button.dataset.deviceBookAction;
+      if (!id || !action || this.#state.device.kind !== "ready" || this.#state.catalogInventoryState !== "ready") return;
+      const review = this.#catalog.snapshot.deviceBookReviews?.get(id);
+      if (!review || review.token !== Number(button.dataset.token)) return;
+      const token = review.token;
+      if (action === "approve") {
+        const index = Number(button.dataset.index);
+        if (review.choices[index]) this.#handlers.onDeviceBookAction?.({ id, token, action, index });
+      } else if (action === "undo" || action === "dismiss") {
+        this.#handlers.onDeviceBookAction?.({ id, token, action });
+      } else if (action === "manual" || action === "search") {
+        const title = window.prompt(action === "search" ? "Search Open Library by book title" : "Title shown on the Kindle")?.trim();
+        if (!title || title.length > (action === "manual" ? 300 : 160)) return;
+        const author = action === "manual" ? window.prompt("Author shown on the Kindle")?.trim() : undefined;
+        if (action === "manual" && (!author || author.length > 160)) return;
+        this.#handlers.onDeviceBookAction?.({ id, token, action, title, author });
+      }
+    }));
     scope.querySelector<HTMLButtonElement>('button[data-ui-action="continue-kindle-scan"]')?.addEventListener("click", () => {
       if (this.#catalog.snapshot.sendBusy || this.#catalog.snapshot.bulkActionBusy) return;
       void this.#handlers.onKindleScanRequested?.();
@@ -1355,12 +1376,15 @@ export class AppView {
       if (!itemId) return;
       const bookId = button.dataset.bookId;
       if (button.closest(".library-book-details-sheet")) this.#closeBookDetails(true, false);
+      const fromQueue = !!button.closest(".library-queue-sheet");
+      if (fromQueue) this.#catalog.toggleSendQueue(false);
       this.#writeCatalogRoute({
+        ...(fromQueue ? { sendQueueOpen: false } : {}),
         bookId: null,
         matchItemId: itemId,
         matchBookId: bookId ?? null,
         seriesKey: null,
-      }, "push", { kindleBridgeMatch: itemId });
+      }, "push", { kindleBridgeMatch: itemId, fromQueue });
       void this.#catalog.openMatchReview(itemId, bookId);
     }));
     scope.querySelectorAll<HTMLElement>('[data-ui-action="close-match-review"]').forEach((element) => element.addEventListener("click", () => this.#closeMatchReview()));
@@ -1691,7 +1715,11 @@ export class AppView {
 
   #closeMatchReview(updateHistory = true): void {
     const itemId = this.#catalog.snapshot.matchReview?.itemId;
-    if (!itemId) return;
+    if (!itemId || this.#catalog.snapshot.matchReview?.busy) return;
+    if (updateHistory && window.history.state?.fromQueue === true && window.history.state?.kindleBridgeMatch === itemId) {
+      window.history.back();
+      return;
+    }
     this.#catalog.closeMatchReview();
     if (updateHistory) this.#writeCatalogRoute({ matchItemId: null, matchBookId: null }, "replace");
     this.#restoreMatchReviewOrigin(itemId);
@@ -2265,6 +2293,14 @@ export class AppView {
   setAdvancedPartialObjectProbe(state: AdvancedPartialObjectProbeViewState): void {
     this.#advancedPartialObjectProbe = state;
     this.#renderAdvancedPartialObjectProbe();
+  }
+
+  get deviceTitleSearch(): boolean {
+    return this.#catalog.snapshot.serviceStatus?.deviceTitleSearch === true;
+  }
+
+  setDeviceBookReviews(reviews?: ReadonlyMap<string, import("./kindle/book-identification").DeviceBookReview>): void {
+    this.#catalog.setDeviceBookReviews(reviews);
   }
 
   get activeCatalogProfileId(): string | undefined {

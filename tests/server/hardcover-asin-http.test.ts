@@ -157,3 +157,17 @@ describe("ASIN discovery and series HTTP integration", () => {
     expect(editions).toHaveBeenCalledOnce();
   });
 });
+
+it("opts in to the exact browser title search endpoint only for an enabled deployment", async () => {
+  try {
+    for (const enabled of [false, true]) {
+      vi.stubEnv("SHELFSEND_DEVICE_TITLE_SEARCH", enabled ? "1" : undefined);
+      const app = await setup();
+      const response = await fetch(new URL("/api/status", app.prefix));
+      expect(response.ok).toBe(true);
+      expect((await response.json()).deviceTitleSearch).toBe(enabled ? true : undefined);
+      expect(response.headers.get("Content-Security-Policy")).toContain(
+        enabled ? "connect-src 'self' https://openlibrary.org/search.json;" : "connect-src 'self';");
+    }
+  } finally { vi.unstubAllEnvs(); }
+});

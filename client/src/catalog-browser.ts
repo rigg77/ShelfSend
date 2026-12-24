@@ -153,6 +153,7 @@ export interface CatalogBrowserSnapshot {
   readonly kindleFilterStatuses?: ReadonlyMap<string, CatalogKindleStatus>;
   readonly kindleStatusCountsByProfile: ReadonlyMap<string, CatalogKindleStatusCounts>;
   readonly kindleInventory?: CatalogKindleInventory;
+  readonly deviceBookReviews?: ReadonlyMap<string, import("./kindle/book-identification").DeviceBookReview>;
   readonly kindleInventoryOffset: number;
   /** Device-only search; never sent to the catalog or scoped to a library. */
   readonly kindleInventoryQuery?: string;
@@ -5072,6 +5073,11 @@ export class CatalogBrowser {
     this.#set({ kindleStatus, kindleStatusCountsByProfile }, "all");
     if (this.#eventStreamExpected && !this.#snapshot.liveUpdatesConnected) this.#downgradeKindleEvidence(false);
     this.#requestKindleReload();
+  }
+
+  setDeviceBookReviews(deviceBookReviews: CatalogBrowserSnapshot["deviceBookReviews"]): void {
+    this.#snapshot = { ...this.#snapshot, deviceBookReviews };
+    if (this.#snapshot.filters.view === "on-kindle") this.#render("results");
   }
 
   setKindleInventory(inventory: CatalogKindleInventory | undefined): void {

@@ -1,3 +1,4 @@
+import { KindleIdentification } from "./kindle/book-identification";
 import { convertEpub, type ConversionResult } from "./api/convert";
 import type { ConversionOverrides } from "./api/conversion-overrides";
 import { AppError, toAppError } from "./app-error";
@@ -573,6 +574,7 @@ function failInterruptedTransfer(
 }
 
 export class AppController {
+  #identification?: KindleIdentification;
   readonly log: DebugLog;
   readonly #view: AppView;
   readonly #dependencies: AppControllerDependencies;
@@ -724,6 +726,12 @@ export class AppController {
       onCatalogConnectRequested: () => this.connect("catalog"),
       onCatalogDisconnectRequested: () => this.disconnect(),
       onKindleScanRequested: () => this.refreshKindleInventory(),
+      onDeviceBookAction: (request) => {
+        const session = this.#identification;
+        if (!session || this.#hardwareBusy || this.#state.catalogInventoryState !== "ready"
+          || !this.#connection || this.#connection.closed || session.inventory !== this.#rawCatalogInventory) return;
+        if (session.choose(request)) void this.#queueConnectedCatalogReconciliation();
+      },
       onKoboConnect: () => this.connectKobo(),
       onKoboDisconnect: () => this.disconnectKobo(),
       onKoboRefresh: () => this.#kobo ? this.#kobo.refresh(this.#view.activeCatalogProfileId) : this.connectKobo(),
@@ -3702,7 +3710,22 @@ export class AppController {
       this.log.warn("The active profile match index was unavailable", { failedProfiles: failedIndexes });
     }
     signal?.throwIfAborted();
+    if (this.#identification?.inventory !== inventory) {
+      this.#identification?.stop();
+      this.#identification = undefined;
+      if (this.#view.deviceTitleSearch && inventory.status === "complete") {
+        const session = new KindleIdentification(inventory, (reviews) => {
+          if (this.#identification === session && this.#isActiveConnection(epoch, connection)
+            && this.#rawCatalogInventory === inventory) this.#view.setDeviceBookReviews(reviews);
+        });
+        await session.prepare(connection.identityKeyStability === "installation" ? connection.identityKey : undefined);
+        signal?.throwIfAborted();
+        if (!this.#isActiveConnection(epoch, connection)) return { complete: false, activeProfileComplete: false };
+        this.#identification = session;
+      }
+    }
     const reconciled = await reconcileCatalogIndexes(indexes, inventory, {
+      deviceBookIdentities: this.#identification?.identities,
       deviceLabel: connection.details.model ?? connection.details.productName ?? "Connected Kindle",
       deviceKey: connection.identityKey,
       ...(connection.identityKey ? {
@@ -3749,12 +3772,14 @@ export class AppController {
     this.#view.batchUpdates(() => {
       this.#view.setCatalogKindleStatuses(reconciled.statuses, reconciled.statusCountsByProfile);
       this.#view.setCatalogKindleInventory(presentedInventory);
+      this.#view.setDeviceBookReviews(this.#identification?.reviews);
       this.#catalogInventoryEpoch = comparisonReady ? epoch : undefined;
       this.#commit({
         ...this.#state,
         catalogInventoryState: comparisonReady ? "ready" : "failed",
       });
     });
+    void this.#identification?.run();
     this.log.info("Kindle Documents inventory reconciled in the browser", {
       completeness: inventory.status,
       objects: inventory.objects.length,
@@ -4294,6 +4319,9 @@ export class AppController {
   }
 
   #clearCurrentCatalogInventoryAuthority(): void {
+    this.#identification?.stop();
+    this.#identification = undefined;
+    this.#view.setDeviceBookReviews();
     this.#view.resetKindleCovers();
     this.#rawCatalogInventory = undefined;
     this.#catalogInventoryEpoch = undefined;

@@ -231,6 +231,8 @@ export class CatalogHttpServer {
   private readonly activeRequestWaiters = new Set<() => void>();
   private readonly rateWindows = new Map<string, { startedAt: number; count: number }>();
   private readonly coverProviders: CoverProviderClient;
+  // Only an explicitly opted-in deployment permits browser lookups.
+  private readonly deviceTitleSearch = process.env.SHELFSEND_DEVICE_TITLE_SEARCH === "1";
   private readonly metadataLookupWorker: MetadataLookupWorker;
   private readonly metadataCandidates = new Map<string, CachedMetadataCandidate>();
   private readonly hardcoverDiscovery = new Map<string, {
@@ -440,7 +442,7 @@ export class CatalogHttpServer {
   ): Promise<void> {
     const method = request.method ?? "GET";
     if (method === "GET" && segments.length === 1 && segments[0] === "status") {
-      sendJson(response, 200, this.status());
+      sendJson(response, 200, { ...this.status(), ...(this.deviceTitleSearch ? { deviceTitleSearch: true } : {}) });
       return;
     }
     if (method === "GET" && segments.length === 1 && segments[0] === "healthz") {
@@ -2365,7 +2367,7 @@ export class CatalogHttpServer {
     response.setHeader("X-Frame-Options", "DENY");
     response.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://assets.hardcover.app https://production-img.hardcover.app; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'" + (this.deviceTitleSearch ? " https://openlibrary.org/search.json" : "") + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://assets.hardcover.app https://production-img.hardcover.app; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
     );
     response.setHeader("Permissions-Policy", "usb=(self)");
   }

@@ -972,6 +972,68 @@ describe("AppController local conversion flow", () => {
     });
   });
 
+  it("manually searches by title and offers an undoable duplicate prompt without writing the Kindle", async () => {
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    const app = harness(true, {}, (api) => {
+      vi.mocked(api.getStatus).mockResolvedValue({ available: true, state: "ready", settingsMode: "read-write", database: "ready", cache: "ready", deviceTitleSearch: true });
+    });
+    Object.assign(app.connection, { identityKey: "a".repeat(64), identityKeyStability: "session" });
+    const filename = "B012345678_EBOK.kfx";
+    const file = {
+      handle: 41, storageId: 0x10001, parentHandle: 0x37, objectFormat: 0xb00a,
+      protectionStatus: 0, associationType: 0, size: 8500, filename, relativePath: filename,
+      depth: 1, kind: "file" as const, metadataAdjusted: false, modificationDate: "20261222T141532",
+      bookMetadataState: "skipped-unsupported-format" as const,
+    };
+    const base = completeKindleInventory([file]);
+    const scan: KindleInventorySnapshot = {
+      ...base, bookMetadata: {
+        ...base.bookMetadata!, attemptedObjectCount: 0, parsedObjectCount: 0, enrichedObjectCount: 0,
+        skippedObjectCount: 1, status: "partial", truncated: true, truncationReasons: ["unsupported-format"],
+      },
+    };
+    vi.mocked(app.connection.refreshInventory).mockResolvedValue(scan);
+    const search = vi.fn(async (_url: URL) => Response.json({ docs: [
+      { title: "Book", author_name: ["Author"] }, { title: "<i>Another</i>", author_name: ["Someone else"] },
+    ] }));
+    const button = (selector: string) => app.root.querySelector<HTMLButtonElement>(selector);
+    const action = (name: string) => button('[data-device-book-action="' + name + '"]');
+    const item = () => app.controller.latestCatalogInventory?.items[0];
+    vi.stubGlobal("fetch", search);
+    try {
+      await vi.waitFor(() => expect(button('[data-book-id="book-1"]')).not.toBeNull());
+      await app.controller.connect("catalog");
+      button('.library-nav [data-ui-view="on-kindle"]')!.click();
+      await vi.waitFor(() => expect(action("search")).not.toBeNull());
+      expect(search).not.toHaveBeenCalled();
+      vi.spyOn(window, "prompt").mockReturnValueOnce("Book");
+      action("search")!.click();
+      await vi.waitFor(() => expect(action("approve")).not.toBeNull(), { timeout: 3000 });
+      expect(search.mock.calls[0]![0].searchParams.get("title")).toBe("Book");
+      expect(app.root.querySelector(".kindle-identify-option i")).toBeNull();
+      expect(item()?.title).toBeUndefined();
+      action("approve")!.click();
+      await vi.waitFor(() => expect(item()).toMatchObject({ title: "Book", match: "possible" }));
+      const prompt = '.kindle-library-view [data-ui-action="open-match-review"]';
+      await vi.waitFor(() => expect(button(prompt)?.textContent).toContain("Review duplicate"));
+      button(prompt)!.click();
+      await vi.waitFor(() => expect(button('[data-decision="same-book"]')?.disabled).toBe(false));
+      expect(app.root.querySelector(".library-match-review-sheet")?.textContent).toContain("Decide later");
+      button('[data-decision="same-book"]')!.click();
+      await vi.waitFor(() => expect(item()?.match).toBe("confirmed"));
+      await vi.waitFor(() => expect(button('[data-decision="undo"]')?.disabled).toBe(false));
+      await expect(app.controller.removeCatalogBooks({ profileId: app.book.profileId, targets: [{
+        itemId: item()!.id, bookId: app.book.id, title: app.book.title, filename, size: file.size,
+      }] })).rejects.toThrow(/no longer an exact removable match/u);
+      button('button[data-ui-action="close-match-review"]')!.click();
+      await vi.waitFor(() => expect(action("undo")).not.toBeNull());
+      action("undo")!.click();
+      await vi.waitFor(() => expect(item()?.title).toBeUndefined());
+      expect(app.connection.sendAzW3AndRefreshInventory).not.toHaveBeenCalled();
+      expect(app.connection.removeBooksAndRefreshInventory).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("reviews a KFX filename through the connected controller and retires the decision after a file change", async () => {
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
     const app = harness(true);

@@ -491,13 +491,20 @@ function nestedMetadata(root: ReadonlyMap<number, IonValue>): readonly ReadonlyM
   return output;
 }
 
+export interface KfxTitleChoices {
+  readonly titles: readonly string[];
+  readonly authors: readonly string[];
+}
+
 /**
  * Reads only the metadata entities of a bounded, plain CONT container.
  * All other entity payloads, including book text and images, are ignored.
- */
+ * A conflict remains a parse failure. The optional callback supplies only
+ * bounded choices for human review outside the metadata and diagnostic caches. */
 export function parseKindleKfxMetadata(
   bytes: Uint8Array,
   options: KindleKfxMetadataParserOptions = {},
+  reviewConflict?: (choices: KfxTitleChoices) => void,
 ): KindleBookMetadata {
   const limits = resolveLimits(options);
   if (bytes.byteLength > limits.maxInputBytes) {
@@ -537,11 +544,17 @@ export function parseKindleKfxMetadata(
     }
   }
 
-  const title = oneDistinct(titles, "titles");
   // KFX permits multiple languages. Our single-valued display field is
   // optional and never contributes to identity. Omit it when values differ.
   const language = new Set(languages.map(value => value.toLowerCase())).size === 1 ? languages[0] : undefined;
   const asin = oneDistinct(asins, "ASIN identifiers") ?? oneDistinct(contentIds, "content identifiers");
+  if (reviewConflict && authors.length > 0 && authors.length <= 8 && authors.every((author) => author.length <= 160)) {
+    const unique = [...new Map(titles.map((value) => [value.toLowerCase(), value])).values()];
+    if (unique.length > 1 && unique.length <= 5 && unique.every((value) => value.length <= 300)) {
+      reviewConflict({ titles: unique, authors: [...authors] });
+    }
+  }
+  const title = oneDistinct(titles, "titles");
   const identifiers: string[] = [];
   if (asin) addUnique(identifiers, `asin:${asin}`, limits.maxIdentifiers, "identifiers");
   for (const isbn of isbns) addUnique(identifiers, `isbn:${isbn}`, limits.maxIdentifiers, "identifiers");

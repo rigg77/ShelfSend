@@ -125,6 +125,7 @@ export interface KindleInventoryObject {
   readonly identifiers?: readonly string[];
   readonly language?: string;
   readonly bookMetadataState?: KindleInventoryObjectMetadataState;
+  readonly kfxTitleChoices?: import("./kfx-metadata").KfxTitleChoices;
   /** Browser-only read-side evidence; never serialized to the catalog service. */
   readonly readingEvidence?: KindleReadingEvidence;
   readonly recordedReadingData?: readonly KindleRecordedReadingFile[];
@@ -1243,6 +1244,7 @@ async function enrichBookMetadata(
         enrichedObjects.push(Object.freeze({
           ...object,
           bookMetadataState: "skipped-unsupported-format",
+          ...(sidecar.titleChoices ? { kfxTitleChoices: sidecar.titleChoices } : {}),
         }));
         completeObject();
         continue;

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { automaticTitle, searchOpenLibrary } from "../../client/src/kindle/book-identification";
+import { describe, expect, it, vi } from "vitest";
 import {
   KindleKfxMetadataError,
   parseKindleKfxMetadata,
@@ -173,5 +174,47 @@ describe("bounded KFX metadata parser", () => {
     const hostileValue = concatBytes(Uint8Array.of(0x8e), varUInt(1_000_000));
     const fixture = kfxContainer([kfxEntity(258, 1, hostileValue)]);
     expectCode(() => parseKindleKfxMetadata(fixture), "KFX_METADATA_INVALID_ION");
+  });
+});
+
+describe("device book identification", () => {
+  it("only offers usable titles, omitting opaque store IDs, device data and ambiguous paths", () => {
+    expect(automaticTitle("Pride_and_Prejudice_B012345678_EBOK.kfx")).toBe("Pride and Prejudice");
+    expect(automaticTitle("00423.mobi", "Jane Eyre")).toBe("Jane Eyre");
+    expect(automaticTitle("My_Title.prc")).toBe("My Title");
+    for (const name of ["B012345678_EBOK.kfx", "9781234567890.azw3", "1234-abcdefabcd.kfx", "unknown.kfx",
+      "2b0fb215-e960-4bf6-980e-3f24fa8e947b.azw", "notes.txt", "hidden/path.kfx", "a@example.org.kfx"]) {
+      expect(automaticTitle(name)).toBeUndefined();
+    }
+  });
+
+  it("searches only the title field and retains distinct bounded choices for approval", async () => {
+    const match = { title: "A Work", author_name: ["First Author"] };
+    const send = vi.fn(async (_url: URL, _options: RequestInit) => Response.json({ docs: [
+      match, match, { title: "A Work", author_name: ["Second Author"] }, { title: "Missing author" },
+    ] }));
+    vi.stubGlobal("fetch", send);
+    try {
+      const signal = new AbortController().signal;
+      expect(await searchOpenLibrary("B012345678", signal)).toEqual([]);
+      expect(await searchOpenLibrary("A Work", signal)).toHaveLength(2);
+      expect(send).toHaveBeenCalledTimes(1);
+      const [url, options] = send.mock.calls[0]!;
+      expect(url.origin + url.pathname).toBe("https://openlibrary.org/search.json");
+      expect(Object.fromEntries(url.searchParams)).toEqual({ title: "A Work", fields: "title,author_name", limit: "5" });
+      expect(options).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("offers conflicting titles for review without reporting parsed metadata", () => {
+    const review = vi.fn();
+    const bytes = kfxContainer([
+      kfxEntity(258, 1, ionObject([[153, ionString("First")], [222, ionString("Author, Sample")]])),
+      kfxEntity(490, 2, ionObject([[491, ionList(ionObject([[258, ionList(ionObject([
+        [492, ionString("title")], [307, ionString("Second")],
+      ]))]]))]])),
+    ]);
+    expectCode(() => parseKindleKfxMetadata(bytes, {}, review), "KFX_METADATA_CONFLICT");
+    expect(review).toHaveBeenCalledWith({ titles: ["First", "Second"], authors: ["Sample Author"] });
   });
 });

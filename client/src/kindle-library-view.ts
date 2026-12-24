@@ -56,10 +56,42 @@ function renderFilenameReview(item: CatalogKindleInventoryItem, profileId: strin
     <button type="button" data-ui-action="open-match-review" data-item-id="${escapeHtml(item.id)}" data-book-id="${escapeHtml(first.bookId)}">Review match<span class="sr-only"> for ${escapeHtml(item.filename)}</span></button></div>`;
 }
 
-function renderItem(item: CatalogKindleInventoryItem, reviewProfile: string | undefined): string {
+type DeviceBookReview = import("./kindle/book-identification").DeviceBookReview;
+
+function renderDeviceBookReview(review: DeviceBookReview): string {
+  const button = (action: string, label: string, index?: number) =>
+    `<button type="button" data-device-book-action="${action}" data-token="${review.token}"${index === undefined ? "" : ' data-index="' + index + '"'}>${label}</button>`;
+  if (review.approved) {
+    return `<div class="kindle-identify"><strong>Identified by you</strong> · ${review.remembered ? "Saved in this browser" : "This scan only"}
+      ${button("undo", "Undo")}</div>`;
+  }
+  const text = review.state === "pending" ? "Searching Open Library…"
+    : review.state === "failed" ? "Open Library is unavailable. Try again or enter details."
+    : review.state === "review" ? "Which book is this?"
+    : review.state === "dismissed" ? "Suggestions dismissed" : "No match yet";
+  const candidates = review.choices.map((book, index) =>
+    `<div class="kindle-identify-option"><small>${escapeHtml(book.source)}</small>
+      <p>${escapeHtml(book.title)} · ${escapeHtml(book.authors.join(", "))}</p>
+      ${button("approve", 'Approve<span class="sr-only"> ' + escapeHtml(book.title) + '</span>', index)}</div>`).join("");
+  return `<div class="kindle-identify"><strong>${text}</strong>${review.storageWarning ? "<p>Undo applies only to this scan. Browser storage is unavailable.</p>" : ""}${candidates}
+    <div class="kindle-identify-actions">${candidates ? button("dismiss", "None of these") : ""}
+      ${button("search", "Search by title")}${button("manual", "Enter manually")}</div></div>`;
+}
+
+function renderDuplicatePrompt(item: CatalogKindleInventoryItem, profileId?: string): string {
+  const choices = item.candidates?.filter((choice) => choice.profileId === profileId);
+  const pending = choices?.find((choice) => !choice.decision);
+  const candidate = pending ?? choices?.[0];
+  if (!candidate) return "";
+  const label = pending ? "Review duplicate" : "Review decision";
+  return `<div class="kindle-identify">${pending ? "<p>Possible duplicate in your library. Is it the same book?</p>" : ""}
+    <button type="button" data-ui-action="open-match-review" data-item-id="${escapeHtml(item.id)}" data-book-id="${escapeHtml(candidate.bookId)}">${label}</button></div>`;
+}
+
+function renderItem(item: CatalogKindleInventoryItem, reviewProfile: string | undefined, review?: DeviceBookReview): string {
   return `<li class="kindle-library-item" data-kindle-object-id="${escapeHtml(item.id)}">
     <span class="kindle-library-icon" data-kindle-cover aria-hidden="true">${libraryIcon("book")}</span>
-    <div class="kindle-library-book"><h2>${escapeHtml(itemTitle(item))}</h2><p>${escapeHtml(itemAuthors(item))}</p><small>${escapeHtml(itemFormat(item))} · ${escapeHtml(formatCatalogBytes(item.size))}</small>${renderFilenameReview(item, reviewProfile)}</div>
+    <div class="kindle-library-book"><h2>${escapeHtml(itemTitle(item))}</h2><p>${escapeHtml(itemAuthors(item))}</p><small>${escapeHtml(itemFormat(item))} · ${escapeHtml(formatCatalogBytes(item.size))}</small>${review ? renderDeviceBookReview(review) + (review.approved ? renderDuplicatePrompt(item, reviewProfile) : "") : renderFilenameReview(item, reviewProfile) || renderDuplicatePrompt(item, reviewProfile)}</div>
     <details class="kindle-library-file-details"><summary>File details<span class="sr-only"> for ${escapeHtml(itemTitle(item))}</span></summary><dl><div><dt>Filename</dt><dd>${escapeHtml(item.filename)}</dd></div>${item.path ? `<div><dt>Location on Kindle</dt><dd>${escapeHtml(item.path)}</dd></div>` : ""}</dl></details>
   </li>`;
 }
@@ -94,6 +126,8 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
   const items = inventory?.items ?? [];
   const reviewProfile = status === "complete" && inventory?.matching?.status === "complete"
     && state.catalogInventoryState === "ready" && !disconnectBlocked ? snapshot.filters.profileId : undefined;
+  const reviews = status === "complete" && state.catalogInventoryState === "ready" && !disconnectBlocked
+    ? snapshot.deviceBookReviews : undefined;
   const matchingItems = items.filter((item) => !normalizedQuery || [item.title, item.author,
     ...(item.authors ?? []), item.filename, item.format, item.path,
     ...filenameSuggestions(item, reviewProfile).flatMap(({ suggestion }) => [suggestion!.title, ...suggestion!.authors])]
@@ -148,7 +182,7 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
       + (kfx.otherUnknown ? ` Other unidentified book files · ${kfx.otherUnknown}.` : "")
       + (inventory.metadata?.resolvedByReview ? " Your confirmations account for the missing metadata."
         : inventory.metadata?.status === "partial" ? " Unmatched books stay blocked to avoid duplicates." : ""));
-    if (reviewProfile) {
+    if (reviewProfile && !reviews?.size) {
       const pending = items.filter((item) =>
         filenameSuggestions(item, reviewProfile).some((suggestion) => !suggestion.decision)).length;
       const confirmed = items.filter((item) => item.manuallyMatched && filenameSuggestions(item, reviewProfile).length).length;
@@ -158,6 +192,12 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
         notices.push("No pending filename suggestions in this library. An opaque filename needs a matching catalog ID.");
       }
     }
+  }
+  if (reviews?.size) {
+    const list = Array.from(reviews.values());
+    const count = (state: DeviceBookReview["state"]) => list.filter((r) => r.state === state).length;
+    notices.push(`Book identification · ${count("approved")} approved of ${list.length}, ${count("review")} to review, ${count("pending")} searching. `
+      + "Open Library searches use titles only. Choose Search by title to try again. Only your approvals count.");
   }
   if (deferred && scanButton && status === "complete") {
     notices.push(`${deferred} KFX ${deferred === 1 ? "file was" : "files were"} deferred. Leave the Kindle connected and select Continue scan to check up to 128 MiB more. Files over 8 MiB still need separate metadata.`);
@@ -180,7 +220,7 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
     ${notices.map((notice) => `<p class="kindle-library-notice" role="status">${escapeHtml(notice)}</p>`).join("")}
     <div class="kindle-library-toolbar"><label class="kindle-library-search"><span class="sr-only">Search Kindle contents</span>${libraryIcon("search")}<input id="kindle-inventory-search" data-ui-action="search-kindle-inventory" type="search" value="${escapeHtml(query)}" placeholder="Search Kindle by title, author, or filename…" autocomplete="off" /></label>${renderLibraryLayoutControls(snapshot)}</div>
     ${inventory ? `<div class="kindle-library-summary"><span>${escapeHtml(summary)}</span><span>${escapeHtml(scannedTime(inventory.scannedAt))}</span></div>` : ""}
-    ${shown.length ? `<ul class="kindle-library-list library-book-grid" data-layout="${layout}" style="--library-card-min-width: ${normalizeLibraryCardSize(snapshot.cardSize)}px">${shown.map((item) => renderItem(item, reviewProfile)).join("")}</ul>` : `<div class="kindle-library-empty"><span aria-hidden="true">${libraryIcon("device")}</span><h2>${emptyTitle}</h2><p>${emptyMessage}</p></div>`}
+    ${shown.length ? `<ul class="kindle-library-list library-book-grid" data-layout="${layout}" style="--library-card-min-width: ${normalizeLibraryCardSize(snapshot.cardSize)}px">${shown.map((item) => renderItem(item, reviewProfile, reviews?.get(item.id))).join("")}</ul>` : `<div class="kindle-library-empty"><span aria-hidden="true">${libraryIcon("device")}</span><h2>${emptyTitle}</h2><p>${emptyMessage}</p></div>`}
     ${matchingItems.length > PAGE_SIZE ? `<nav class="kindle-library-pagination" aria-label="Kindle content pages"><button type="button" data-ui-action="kindle-page" data-page-offset="${Math.max(0, offset - PAGE_SIZE)}"${offset === 0 ? " disabled" : ""}>Previous</button><span>${(offset + 1).toLocaleString()}–${Math.min(offset + PAGE_SIZE, matchingItems.length).toLocaleString()} of ${matchingItems.length.toLocaleString()}</span><button type="button" data-ui-action="kindle-page" data-page-offset="${Math.min(maxOffset, offset + PAGE_SIZE)}"${offset === maxOffset ? " disabled" : ""}>Next</button></nav>` : ""}
   </section>`;
 }

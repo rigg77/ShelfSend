@@ -115,6 +115,7 @@ export type CatalogRootStatus =
   | "unknown";
 
 export interface CatalogServiceStatus {
+  readonly deviceTitleSearch?: boolean;
   readonly available: boolean;
   readonly state: "ready" | "indexing" | "degraded" | "unavailable";
   readonly updatedAt?: string;
@@ -959,6 +960,7 @@ function parseStatus(value: unknown): CatalogServiceStatus {
       ? "indexing"
       : raw === "indexing" || raw === "degraded" || raw === "unavailable" ? raw : "ready";
   return {
+    ...(item.deviceTitleSearch === true ? { deviceTitleSearch: true } : {}),
     available: database === "ready" && booleanValue(item.available, live ?? state !== "unavailable"),
     state,
     updatedAt: optionalText(item.updatedAt ?? item.catalogUpdatedAt),

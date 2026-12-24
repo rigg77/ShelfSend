@@ -43,6 +43,8 @@ export interface CatalogReconciliationResult {
 }
 
 export interface ReconcileCatalogOptions {
+  /** Pending device identifications stay unknown. Only reviewed titles enter normal duplicate checks. */
+  readonly deviceBookIdentities?: ReadonlyMap<number, import("./kindle/book-identification").BookIdentity | undefined>;
   readonly deviceLabel: string;
   readonly scannedAt?: Date;
   /** Opaque installation-HMAC device identity. It is never rendered or logged. */
@@ -238,15 +240,24 @@ export async function reconcileCatalogIndexes(
   snapshot: KindleInventorySnapshot,
   options: ReconcileCatalogOptions,
 ): Promise<CatalogReconciliationResult> {
-  const files = snapshot.objects.filter((object) => object.kind === "file");
+  const rawFiles = snapshot.objects.filter((object) => object.kind === "file");
+  const identified = new Set<number>();
+  const files = rawFiles.map((file) => {
+    const approved = options.deviceBookIdentities?.get(file.handle);
+    if (!approved || file.metadataAdjusted || file.managedToken || !isKindleReadableBookFilename(file.filename)
+      || hasSufficientKindleObjectDistinguishability(file)) return file;
+    identified.add(file.handle);
+    return { ...file, title: approved.title, authors: approved.authors };
+  });
   const objects: readonly KindleObjectMatchInput[] = files
     .filter((object) => isKindleReadableBookFilename(object.filename))
     .map(kindleInventoryObjectToMatchInput);
+  const comparable = objects.filter((object) => !options.deviceBookIdentities?.has(object.handle) || identified.has(object.handle));
   // Treat the summary as a useful signal, not sole proof. This object-level
   // check also protects reconciliation of snapshots produced by older clients
   // that could label successfully parsed empty/title-only objects complete.
   const metadataCanProveAbsence = snapshot.bookMetadata?.status === "complete"
-    && objects.every(hasSufficientKindleObjectDistinguishability);
+    && !identified.size && objects.every(hasSufficientKindleObjectDistinguishability);
   const statuses = new Map<string, CatalogKindleStatus>();
   const statusCountsByProfile = new Map<string, CatalogKindleStatusCounts>();
   const associations = new Map<number, ObjectAssociation>();
@@ -314,10 +325,14 @@ export async function reconcileCatalogIndexes(
         sourceFilename: entry.sourceFilename,
         managedToken,
         deliveries,
-      }, objects, snapshot.status, snapshot.bookMetadata?.status ?? "disabled");
+      }, comparable, snapshot.status, snapshot.bookMetadata?.status ?? "disabled");
       let effectiveCandidates = match.candidates;
-      let effectiveMatchStatus = match.status;
-      if (match.status === "possible" && match.candidates.length > 0) {
+      // An approved device title identifies the file. It does not also decide
+      // whether a similar catalog edition is a duplicate.
+      const needsComparison = match.status === "confirmed" && match.candidates.length > 0
+        && match.candidates.every((object) => identified.has(object.handle));
+      let effectiveMatchStatus = needsComparison ? "possible" as const : match.status;
+      if (effectiveMatchStatus === "possible" && match.candidates.length > 0) {
         const reviewed: Array<{
           readonly candidate: KindleObjectMatchInput;
           readonly decision?: "same-book" | "not-this-book";
@@ -361,7 +376,7 @@ export async function reconcileCatalogIndexes(
             profileId: index.profileId,
             bookId: entry.bookId,
             ...(suggestion ? { suggestion } : {}),
-            reason: manualMatchReason(match.evidence),
+            reason: needsComparison ? "The title you approved resembles this library book. Are they the same?" : manualMatchReason(match.evidence),
             evidence: matchEvidenceBreakdown(
               entry,
               candidate,
@@ -401,7 +416,7 @@ export async function reconcileCatalogIndexes(
         possibleMatchReviews.set(`${index.profileId}\u0000${entry.bookId}`, {
           profileId: index.profileId,
           bookId: entry.bookId,
-          reason: manualMatchReason(match.evidence),
+          reason: needsComparison ? "The title you approved resembles this library book. Are they the same?" : manualMatchReason(match.evidence),
           evidence: matchEvidenceBreakdown(
             entry,
             effectiveCandidates[0],
@@ -530,16 +545,22 @@ export async function reconcileCatalogIndexes(
   }
 
   // Only complete, profile-local human identification of every remaining
-  // unknown KFX can close the absence gap. A rejection, filename, incomplete
+  // unidentified file can close the absence gap. A rejection, filename, incomplete
   // hierarchy or aggregate scan counter alone is never sufficient.
   const metadata = snapshot.bookMetadata;
-  const unknownObjects = objects.filter((object) => !hasSufficientKindleObjectDistinguishability(object));
+  const unknownObjects = objects.filter((object) => identified.has(object.handle)
+    || !hasSufficientKindleObjectDistinguishability(object));
   const resolvedByReview = indexes.length === 1 && snapshot.status === "complete" && snapshot.issueCount === 0
     && metadata?.status === "partial" && metadata.eligibleObjectCount === objects.length
-    && metadata.failedObjectCount === 0 && metadata.truncationReasons.every((reason) => reason === "unsupported-format")
-    && unknownObjects.length > 0 && unknownObjects.length === metadata.skippedObjectCount + metadata.indistinguishableObjectCount
+    && metadata.truncationReasons.every((reason) => reason === "unsupported-format")
+    && metadata.failedObjectCount === files.filter((f) => f.bookMetadataState === "failed" && identified.has(f.handle)).length
+    && unknownObjects.length > 0
+    && unknownObjects.length === metadata.skippedObjectCount + metadata.indistinguishableObjectCount + metadata.failedObjectCount
     && unknownObjects.every(({ handle, filename }) => {
       const file = fileByHandle.get(handle);
+      if (file && identified.has(handle)) {
+        return file.size > 0 && !duplicatePaths.has(file.relativePath) && hasSufficientKindleObjectDistinguishability(file);
+      }
       const claim = associations.get(handle);
       return /\.kfx$/iu.test(filename) && file?.modificationDate !== undefined && file.size > 0
         && claim?.status === "confirmed" && manualClaims.get(handle)?.has(claim.bookId)
@@ -589,7 +610,8 @@ export async function reconcileCatalogIndexes(
       ...(candidateReviews.has(object.handle) ? { candidates: candidateReviews.get(object.handle) } : {}),
       ...(association === undefined ? {} : { bookId: association.bookId }),
       match: association?.status ?? "unmatched",
-      ...(association && manualClaims.get(object.handle)?.has(association.bookId) ? { manuallyMatched: true } : {}),
+      ...(identified.has(object.handle) || (association && manualClaims.get(object.handle)?.has(association.bookId))
+        ? { manuallyMatched: true } : {}),
       ...(association?.stalePresentation === true ? { stalePresentation: true } : {}),
     };
   });

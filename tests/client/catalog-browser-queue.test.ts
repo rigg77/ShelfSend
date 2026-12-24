@@ -180,7 +180,7 @@ describe("CatalogBrowser persistent send queue", () => {
     browser.dispose();
   });
 
-  it("rechecks each entry and removes verified successes in one final queue mutation", async () => {
+  async function batchFixture(holdDuplicate = false) {
     const books = [book("a"), book("b"), book("c")];
     let queue: CatalogSendQueue = {
       profileId: profile.id,
@@ -229,7 +229,7 @@ describe("CatalogBrowser persistent send queue", () => {
       }),
     } as unknown as CatalogApi;
     const onSendRequested = vi.fn(async ({ book: item }: { book: CatalogBook }) => {
-      if (item.id === "b") throw new Error("cable interrupted");
+      if (!holdDuplicate && item.id === "b") throw new Error("cable interrupted");
     });
     const onSendBatchFinished = vi.fn().mockResolvedValue(undefined);
     const stored = new Map<string, string>();
@@ -240,14 +240,27 @@ describe("CatalogBrowser persistent send queue", () => {
     const browser = new CatalogBrowser(api, { onSendRequested, onSendBatchFinished }, () => undefined, storage);
     await browser.start();
     await vi.waitFor(() => expect(browser.snapshot.sendQueueState).toBe("ready"));
-    browser.setKindleStatuses(new Map(books.map(({ id }) => [id, "not-on-kindle"] as const)), new Map([
-      [profile.id, { confirmed: 0, possible: 0, notOnKindle: 3, unknown: 0 }],
+    browser.setKindleStatuses(new Map(books.map(({ id }) => [id, holdDuplicate && id === "b" ? "possible" : "not-on-kindle"] as const)), new Map([
+      [profile.id, { confirmed: 0, possible: holdDuplicate ? 1 : 0, notOnKindle: holdDuplicate ? 2 : 3, unknown: 0 }],
     ]));
     browser.setKindleInventory({
       deviceLabel: "Kindle", scannedAt: "2026-01-01T00:00:00Z", completeness: "complete",
       items: [], total: 0, truncated: false, matching: { status: "complete", matchedProfiles: 1, failedProfiles: 0 },
     });
 
+    return { browser, onSendRequested, onSendBatchFinished, queryBooks, replaceSendQueue, stored };
+  }
+
+  it("keeps a duplicate queued and sends the ready books on both sides", async () => {
+    const { browser, onSendRequested, replaceSendQueue } = await batchFixture(true);
+    await browser.sendQueuedBooks();
+    expect(onSendRequested.mock.calls.map(([request]) => request.book.id)).toEqual(["a", "c"]);
+    expect(replaceSendQueue.mock.calls[0]?.[1].bookIds).toEqual(["b"]);
+    browser.dispose();
+  });
+
+  it("rechecks each entry and removes verified successes in one final queue mutation", async () => {
+    const { browser, onSendRequested, onSendBatchFinished, queryBooks, replaceSendQueue, stored } = await batchFixture();
     await browser.sendQueuedBooks();
 
     expect(onSendRequested.mock.calls.map(([request]) => request.book.id)).toEqual(["a", "b"]);

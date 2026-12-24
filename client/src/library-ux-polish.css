@@ -19,6 +19,11 @@
 .kindle-library-icon { display: grid; place-items: center; width: 44px; height: 56px; background: var(--surface-soft); color: var(--green); border: 1px solid var(--border); border-radius: 6px; }
 .kindle-library-icon svg { width: 24px; height: 24px; }
 .kindle-library-book { min-width: 0; }
+.kindle-identify { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; font-size: 13px; }
+.kindle-identify-option { padding-block: 8px; }
+.kindle-library-book .kindle-identify-option p { white-space: normal; overflow-wrap: anywhere; display: block; }
+.kindle-identify-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.kindle-identify button { font-size: 13px; white-space: normal; }
 .kindle-filename-review { padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--border); }
 .kindle-filename-review p { margin-top: 4px; }
 .kindle-filename-review button { margin-top: 3px; font-size: 13px; }

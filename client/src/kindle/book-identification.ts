@@ -1,0 +1,258 @@
+import { isKindleReadableBookFilename, type KindleInventoryObject, type KindleInventorySnapshot } from "./inventory";
+import { hasSufficientKindleObjectDistinguishability } from "./matching";
+
+export interface BookIdentity {
+  readonly title: string;
+  readonly authors: readonly string[];
+  readonly source: "Open Library" | "Kindle" | "Manual";
+}
+export interface DeviceBookReview {
+  readonly token: number;
+  readonly state: "pending" | "review" | "approved" | "missing" | "failed" | "dismissed";
+  readonly choices: readonly BookIdentity[];
+  readonly approved?: BookIdentity;
+  readonly remembered?: boolean;
+  readonly storageWarning?: boolean;
+}
+export interface DeviceBookAction {
+  id: string;
+  token: number;
+  action: "approve" | "dismiss" | "undo" | "search" | "manual";
+  index?: number;
+  title?: string;
+  author?: string;
+}
+
+const ENDPOINT = "https://openlibrary.org/search.json";
+const STORE = "shelfsend.title-reviewed.v1";
+const MAX = 2000;
+const DAY = 86400000;
+const clean = (s: unknown, max: number): s is string => typeof s === "string" && s.length <= max
+  && !!s.trim() && !/[\p{Cc}\p{Cf}]/u.test(s);
+function valid(book: BookIdentity): boolean {
+  return !!book && clean(book.title, 300) && Array.isArray(book.authors)
+    && book.authors.length > 0 && book.authors.length <= 8 && book.authors.every((author) => clean(author, 160))
+    && ["Open Library", "Kindle", "Manual"].includes(book.source);
+}
+
+// Only recognizable titles go to the provider. Keep opaque IDs local.
+// A human can still supply a short title or correct an ambiguous filename.
+function validTitle(value: unknown): value is string {
+  return clean(value, 160) && !/[\\/@]/u.test(value)
+    && !/(?:^|[^\p{L}\p{N}])(?:B0[A-Z0-9]{8}|\d{8,}|[a-f\d-]{12,})(?:$|[^\p{L}\p{N}])/iu.test(value);
+}
+
+export function automaticTitle(filename: string, embedded?: string): string | undefined {
+  if (!clean(filename, 255) || !isKindleReadableBookFilename(filename) || /[\\/@:?#%]/u.test(filename)) return;
+  const name = filename.slice(0, filename.lastIndexOf(".")).normalize("NFKC")
+    .replace(/(?:^|[ _.-])B0[A-Z0-9]{8}(?=$|[ _.-])/giu, " ")
+    .replace(/(?:^|[ _.-])(?:EBOK|PDOC|sample|ASIN|ISBN)(?=$|[ _.-])/giu, " ")
+    .replace(/[_.]+/gu, " ").trim();
+  // "Title - Author" and "Author - Title" are indistinguishable here.
+  if (!embedded && /\s[-–—]\s/u.test(name)) return;
+  const title = (embedded?.trim() || name).replace(/\s+/gu, " ");
+  if (!validTitle(title) || !/\p{L}{3}/u.test(title)
+      || /^(?:metadata|unknown|untitled|document|book|sample|unidentified|download|kindle|file)(?:[ -]?\d+)?$/iu.test(title)
+      || title.split(/[ -]/u).some((word) => word.length > 30 || /^[a-f0-9]{8,}$/iu.test(word)
+        || (/\d/u.test(word) && word.length >= 6))) return;
+  return title;
+}
+
+async function readResponse(response: Response): Promise<unknown> {
+  const limit = 256 * 1024;
+  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit
+      || !response.headers.get("content-type")?.includes("application/json")) {
+    await response.body?.cancel();
+    throw new Error("Lookup unavailable");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "", size = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error("Lookup response too large");
+    }
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode());
+}
+
+export async function searchOpenLibrary(title: string, signal: AbortSignal): Promise<BookIdentity[]> {
+  const url = new URL(ENDPOINT);
+  if (!validTitle(title)) return [];
+  url.searchParams.set("title", title);
+  url.searchParams.set("fields", "title,author_name");
+  url.searchParams.set("limit", "5");
+  const response = await fetch(url, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    mode: "cors", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
+  });
+  const data = await readResponse(response);
+  if (!data || typeof data !== "object" || !("docs" in data) || !Array.isArray(data.docs)) throw new Error("Invalid search results");
+  const result: BookIdentity[] = [];
+  for (const row of data.docs.slice(0, 5)) {
+    if (!row) continue;
+    const book: BookIdentity = { source: "Open Library", title: row.title, authors: row.author_name };
+    if (valid(book) && !result.some((b) => b.title === book.title && b.authors.join() === book.authors.join())) result.push(book);
+  }
+  return result;
+}
+
+type Stored = { key: string; at: number; book: BookIdentity };
+function saved(): Stored[] {
+  try {
+    const list: Stored[] = JSON.parse(localStorage.getItem(STORE) ?? "[]");
+    return list.slice(-MAX).filter((s) => s && /^[a-f0-9]{64}$/u.test(s.key) && s.at <= Date.now()
+      && s.at > Date.now() - 365 * DAY && valid(s.book));
+  } catch { return []; }
+}
+
+async function storageKey(device: string | undefined, file: KindleInventoryObject): Promise<string | undefined> {
+  if (!device || !/^[a-f0-9]{64}$/iu.test(device) || !file.modificationDate || !globalThis.crypto?.subtle) return undefined;
+  const data = [device, file.storageId, file.relativePath, file.objectFormat, file.size,
+    file.modificationDate, file.kfxTitleChoices, file.title, file.authors, file.identifiers];
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// Re-enumeration after a send must not repeatedly look up the same title.
+// Retain suggestions briefly in memory only. Explicit searches always refresh.
+const recent = new Map<string, { at: number; choices: BookIdentity[] }>();
+type Job = { handle: number; key?: string; review: DeviceBookReview; title?: string; explicit?: boolean };
+let sequence = 0;
+let nextRequest = 0;
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** One live inventory. The only provider input is a title.
+ * Approval is separate from the catalog, device metadata and removal authority. */
+export class KindleIdentification {
+  readonly #jobs = new Map<string, Job>();
+  readonly #abort = new AbortController();
+  #working = false;
+  #priority?: Job;
+  constructor(readonly inventory: KindleInventorySnapshot,
+    private readonly publish: (reviews: ReadonlyMap<string, DeviceBookReview>) => void,
+    private readonly lookup = searchOpenLibrary) {}
+
+  stop(): void { this.#abort.abort(); }
+  get reviews(): ReadonlyMap<string, DeviceBookReview> {
+    return new Map(Array.from(this.#jobs, ([id, job]) => [id, job.review]));
+  }
+  get identities(): ReadonlyMap<number, BookIdentity | undefined> {
+    return new Map(Array.from(this.#jobs.values(), (job) => [job.handle, job.review.approved]));
+  }
+
+  async prepare(stableDevice?: string): Promise<void> {
+    if (this.inventory.status !== "complete" || this.inventory.issueCount !== 0
+      || this.inventory.bookMetadata?.status !== "partial") return;
+    const paths = new Map<string, number>();
+    for (const f of this.inventory.objects) paths.set(f.relativePath, (paths.get(f.relativePath) ?? 0) + 1);
+    const known = new Map(saved().map((s) => [s.key, s.book]));
+    const files = this.inventory.objects.filter((f) => f.kind === "file" && !f.managedToken && !f.metadataAdjusted
+      && f.size > 0 && f.relativePath.length > 0 && paths.get(f.relativePath) === 1 && isKindleReadableBookFilename(f.filename)
+      && !/^metadata\.kfx$/iu.test(f.filename) && !hasSufficientKindleObjectDistinguishability(f)).slice(0, MAX);
+    const keys = await Promise.all(files.map((file) => storageKey(stableDevice, file).catch(() => undefined)));
+    files.forEach((file, index) => {
+      const key = keys[index];
+      const approved = key ? known.get(key) : undefined;
+      const local = file.kfxTitleChoices;
+      const choices = local?.titles.map((title): BookIdentity => ({ title, authors: local.authors, source: "Kindle" })).filter(valid) ?? [];
+      const title = automaticTitle(file.filename, file.title);
+      const state = approved ? "approved" : choices.length ? "review" : title ? "pending" : "missing";
+      this.#jobs.set("mtp-" + file.handle.toString(16).padStart(8, "0"), {
+        handle: file.handle, key, title, review: { state, token: ++sequence, choices, approved, remembered: !!approved },
+      });
+    });
+  }
+
+  async run(): Promise<void> {
+    if (this.#working) return;
+    this.#working = true;
+    const signal = this.#abort.signal;
+    try {
+      while (!signal.aborted) {
+        const job = this.#priority?.review.state === "pending" ? this.#priority
+          : Array.from(this.#jobs.values()).find((j) => j.review.state === "pending");
+        this.#priority = undefined;
+        if (!job) return;
+        const before = job.review;
+        let choices: BookIdentity[] = [];
+        let failed = false;
+        const cached = job.title && !job.explicit && this.lookup === searchOpenLibrary ? recent.get(job.title) : undefined;
+        if (cached && Date.now() - cached.at < 600000) choices = cached.choices;
+        else if (job.title) {
+          if (nextRequest > Date.now()) await pause(nextRequest - Date.now(), signal);
+          if (signal.aborted) return;
+          if (before !== job.review) continue;
+          nextRequest = Date.now() + 1100;
+          const title = job.title;
+          try {
+            choices = await this.lookup(title, signal);
+            if (!signal.aborted && this.lookup === searchOpenLibrary) {
+              recent.set(title, { at: Date.now(), choices });
+              if (recent.size > 256) recent.delete(recent.keys().next().value!);
+            }
+          } catch {
+            failed = true;
+            if (!signal.aborted) nextRequest = Date.now() + 5000;
+          }
+        }
+        if (signal.aborted) return;
+        if (job.review !== before) continue;
+        job.review = { token: ++sequence, state: failed ? "failed" : choices.length ? "review" : "missing", choices };
+        this.publish(this.reviews);
+      }
+    } finally { this.#working = false; }
+  }
+
+  choose(request: DeviceBookAction): boolean {
+    const job = this.#jobs.get(request.id);
+    if (!job || this.#abort.signal.aborted || job.review.token !== request.token) return false;
+    const { action, title, author } = request;
+    const before = job.review;
+    if (action === "undo" ? !before.approved : !!before.approved) return false;
+    if (action === "search" || action === "dismiss" || action === "manual") {
+      if (action === "search") {
+        if (!validTitle(title)) return false;
+        job.title = title;
+        job.explicit = true;
+        this.#priority = job;
+      }
+      const choices: BookIdentity[] = [];
+      if (action === "manual") {
+        if (!clean(title, 300) || !clean(author, 160)) return false;
+        choices.push({ title, authors: [author], source: "Manual" });
+      }
+      job.review = { token: ++sequence, choices, state: action === "search" ? "pending" : choices.length ? "review" : "dismissed" };
+      this.publish(this.reviews);
+      void this.run();
+      return false;
+    }
+    const approved = action === "approve" ? before.choices[request.index ?? -1] : undefined;
+    if (action !== "undo" && (!approved || !valid(approved))) return false;
+    let remembered = false;
+    let storageWarning = false;
+    if (job.key) {
+      const list = saved().filter((item) => item.key !== job.key);
+      if (approved) list.push({ key: job.key, at: Date.now(), book: approved });
+      try { localStorage.setItem(STORE, JSON.stringify(list.slice(-MAX))); remembered = !!approved; }
+      catch {
+        storageWarning = !approved && !!before.remembered;
+      }
+    }
+    const choices = before.choices.length ? before.choices : before.approved ? [before.approved] : [];
+    job.review = { token: ++sequence, state: approved ? "approved" : "review", choices, approved, remembered, storageWarning };
+    this.publish(this.reviews);
+    return true;
+  }
+}
