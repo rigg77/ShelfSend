@@ -1,6 +1,6 @@
 import { libraryIcon } from "./library-icons";
 import {
-  sameIdentity, searchTitlePage, titleQuery, validIdentity,
+  sameIdentity, searchAvailableTitlePage, titleQuery, validIdentity,
   type BookIdentity, type DeviceBookReview,
 } from "./kindle/book-identification";
 
@@ -18,7 +18,7 @@ export function editDeviceMetadata(options: {
   current: () => boolean;
   approve: (book: BookIdentity) => boolean | Promise<boolean>;
   closed: () => void;
-}, lookup = searchTitlePage): DeviceEditor {
+}, lookup = searchAvailableTitlePage): DeviceEditor {
   const dialog = document.createElement("dialog");
   dialog.className = "library-app-shell device-metadata-editor";
   dialog.setAttribute("aria-labelledby", "device-editor-title");
@@ -30,9 +30,9 @@ export function editDeviceMetadata(options: {
       <button type="button" class="library-sheet-close" aria-label="Close editor">×</button>
     </header>
     <div class="device-editor-body">
-      <section aria-label="Search Open Library">
+      <section aria-label="Search configured providers">
         <form class="device-search">
-          <label for="device-query">Search Open Library by title</label>
+          <label for="device-query">Search configured providers by title</label>
           <div><input type="search" autocomplete="off" spellcheck="false" maxlength="160" id="device-query" placeholder="Type part of a title…">
           <button type="submit" aria-label="Search by title">${libraryIcon("search")}</button></div>
         </form>
@@ -46,7 +46,7 @@ export function editDeviceMetadata(options: {
         <label for="device-title">Title</label><input id="device-title" autocomplete="off" maxlength="300">
         <label for="device-authors">Authors <span> · one per line</span></label>
         <textarea id="device-authors" autocomplete="off" rows="4" maxlength="1290"></textarea>
-        <small>Only the search field goes to Open Library. Edits here stay in this browser.</small>
+        <small>Only the title is searched. Review the result before approving it.</small>
         <p class="device-error" role="alert"></p>
       </section>
     </div>
@@ -68,6 +68,7 @@ export function editDeviceMetadata(options: {
   const broaden = get<HTMLButtonElement>(".broaden");
   get("#device-filename").textContent = options.filename;
   let saving = false;
+  let providerSummary = "";
   let choices: BookIdentity[] = [];
   let selected: BookIdentity | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -117,7 +118,7 @@ export function editDeviceMetadata(options: {
       const name = document.createElement("strong");
       const byline = document.createElement("small");
       name.textContent = book.title;
-      byline.textContent = book.authors.join(", ") + (book.year ? " · " + book.year : "");
+      byline.textContent = [book.authors.join(", "), book.year, book.source].filter(Boolean).join(" · ");
       button.append(name, byline);
       button.setAttribute("aria-pressed", String(selected === book));
       button.addEventListener("click", () => select(book));
@@ -135,6 +136,7 @@ export function editDeviceMetadata(options: {
     if (!append) {
       present([]);
       page = 0;
+      providerSummary = "";
       if (selected && draft() === selected) {
         title.value = authors.value = "";
         selected = undefined;
@@ -158,6 +160,8 @@ export function editDeviceMetadata(options: {
         more.hidden = !result.more;
         status.textContent = choices.length ? choices.length + (choices.length === 1 ? " result" : " results")
           : "No results. Try fewer words or enter details.";
+        if (result.providers) providerSummary = result.providers.join(" / ");
+        if (providerSummary) status.textContent += " — First page: " + providerSummary;
       } catch {
         if (current.signal.aborted || closed) return;
         status.textContent = "Search unavailable. Retry or enter details.";

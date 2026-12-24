@@ -1,3 +1,4 @@
+import { validDeviceTitle, validIdentity, type BookIdentity } from "../shared/kindle-approvals.js";
 import { KindleApprovals } from "./kindle-approvals.js";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
@@ -443,6 +444,32 @@ export class CatalogHttpServer {
     segments: string[],
   ): Promise<void> {
     const method = request.method ?? "GET";
+    if (this.deviceTitleSearch && method === "POST" && segments.length === 1 && segments[0] === "device-title-search") {
+      const input = objectValue(await readJson(request, 1024));
+      requireOnlyFields(input, ["title"]);
+      const title = input.title;
+      if (!validDeviceTitle(title) || !/[\p{L}\p{N}]/u.test(title)) throw new HttpError(400, "invalid_title", "Enter a book title.");
+      const keyedProviders = (["google-books", "hardcover"] as const)
+        .filter(id => this.database.getCoverProviderCredentialState(id).configured);
+      const providers = await this.withProviderRequest(request, response, signal => Promise.all(keyedProviders.map(async id => {
+        const source = id === "google-books" ? "Google Books" : "Hardcover";
+        try {
+          const candidates = await this.coverProviders.searchMetadata(id, { title }, 12, signal);
+          const books: BookIdentity[] = [];
+          for (const { metadata } of candidates) {
+            const year = Number(metadata.publishedAt?.match(/^\d{4}/u)?.[0]);
+            const book = { title: metadata.title, authors: metadata.authors, source, year: year > 0 && year < 3000 ? year : undefined };
+            if (validIdentity(book)) books.push(book);
+          }
+          return { source, books, available: true };
+        } catch {
+          signal.throwIfAborted();
+          return { source, books: [], available: false };
+        }
+      })));
+      sendJson(response, 200, { providers });
+      return;
+    }
     if (this.deviceTitleSearch && segments[0] === "kindle-approvals" && segments.length === 2) {
       const store = this.approvalStore ??= new KindleApprovals(this.database.database);
       if (method === "GET" && segments[1] === "instance") {

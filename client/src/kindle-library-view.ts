@@ -66,8 +66,8 @@ function renderDeviceBookReview(review: DeviceBookReview): string {
     return `<div class="kindle-identify"><strong>Identified by you</strong> · ${review.shared ? "Saved to ShelfSend" : review.remembered ? "Saved in this browser" : "This scan only"}
       ${warning}<div class="kindle-identify-actions">${button("search", "Edit metadata")}${button("undo", "Undo")}</div></div>`;
   }
-  const text = review.state === "pending" ? "Searching Open Library…"
-    : review.state === "failed" ? "Open Library unavailable"
+  const text = review.state === "pending" ? "Searching metadata providers…"
+    : review.state === "failed" ? "Metadata search unavailable"
     : review.state === "review" ? "Suggested matches"
     : review.state === "dismissed" ? "Suggestions dismissed" : "No match yet";
   const first = review.choices[0];
@@ -196,7 +196,7 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
     const list = Array.from(reviews.values());
     const count = (state: DeviceBookReview["state"]) => list.filter((r) => r.state === state).length;
     notices.push(`Book identification · ${count("approved")} approved of ${list.length}, ${count("review")} to review, ${count("pending")} searching. `
-      + "Open Library searches use titles only. Open the metadata editor to search and approve a match. Only your approvals count.");
+      + "Metadata searches use titles only. Open the metadata editor to search and approve a match. Only your approvals count.");
   }
   if (deferred && scanButton && status === "complete") {
     notices.push(`${deferred} KFX ${deferred === 1 ? "file was" : "files were"} deferred. Leave the Kindle connected and select Continue scan to check up to 128 MiB more. Files over 8 MiB still need separate metadata.`);

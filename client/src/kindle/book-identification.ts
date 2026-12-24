@@ -1,7 +1,7 @@
 import { isKindleReadableBookFilename, type KindleInventoryObject, type KindleInventorySnapshot } from "./inventory";
 import { hasSufficientKindleObjectDistinguishability } from "./matching";
 
-import { APPROVAL_BATCH, validIdentity, type BookIdentity, type ApprovalRecord } from "../../../shared/kindle-approvals";
+import { APPROVAL_BATCH, validDeviceTitle, validIdentity, type BookIdentity, type ApprovalRecord } from "../../../shared/kindle-approvals";
 import { sharedApprovals } from "./shared-approvals";
 export { validIdentity, type BookIdentity } from "../../../shared/kindle-approvals";
 
@@ -34,10 +34,7 @@ const clean = (s: unknown, max: number): s is string => typeof s === "string" &&
   && !!s.trim() && !/[\p{Cc}\p{Cf}]/u.test(s);
 // Only recognizable titles go to the provider. Keep opaque IDs local.
 // A human can still supply a short title or correct an ambiguous filename.
-function validTitle(value: unknown): value is string {
-  return clean(value, 160) && !/[\\/@]/u.test(value)
-    && !/(?:^|[^\p{L}\p{N}])(?:B0[A-Z0-9]{8}|\d{8,}|[a-f\d-]{12,})(?:$|[^\p{L}\p{N}])/iu.test(value);
-}
+
 
 export function automaticTitle(filename: string, embedded?: string): string | undefined {
   if (!clean(filename, 255) || !isKindleReadableBookFilename(filename) || /[\\/@:?#%]/u.test(filename)) return;
@@ -48,7 +45,7 @@ export function automaticTitle(filename: string, embedded?: string): string | un
   // "Title - Author" and "Author - Title" are indistinguishable here.
   if (!embedded && /\s[-–—]\s/u.test(name)) return;
   const title = (embedded?.trim() || name).replace(/\s+/gu, " ");
-  if (!validTitle(title) || !/\p{L}{3}/u.test(title)
+  if (!validDeviceTitle(title) || !/\p{L}{3}/u.test(title)
       || /^(?:metadata|unknown|untitled|document|book|sample|unidentified|download|kindle|file)(?:[ -]?\d+)?$/iu.test(title)
       || title.split(/[ -]/u).some((word) => word.length > 30 || /^[a-f0-9]{8,}$/iu.test(word)
         || (/\d/u.test(word) && word.length >= 6))) return;
@@ -80,6 +77,7 @@ async function readResponse(response: Response): Promise<unknown> {
 
 const PAGE_SIZE = 20;
 export interface TitlePage {
+  providers?: string[];
   books: BookIdentity[];
   more: boolean;
 }
@@ -88,7 +86,7 @@ export interface TitlePage {
 // edition titles, so use them only when someone asks for a broader search.
 export function titleQuery(title: string, broad = false): string | undefined {
   title = title.trim();
-  if (!validTitle(title) || !/[\p{L}\p{N}]/u.test(title)) return;
+  if (!validDeviceTitle(title) || !/[\p{L}\p{N}]/u.test(title)) return;
   if (!broad) return title;
   const words = title.toLocaleLowerCase("en-US").match(/[\p{L}\p{N}]+/gu) ?? [];
   const useful = words.filter((word) => !/^(the|a|an|and|or|not|of|to|in|for)$/u.test(word));
@@ -99,7 +97,7 @@ export function titleQuery(title: string, broad = false): string | undefined {
   return "title:(" + tokens.join(" OR ") + ")";
 }
 
-export async function searchTitlePage(title: string, signal: AbortSignal, page = 1, broad = false): Promise<TitlePage> {
+async function openLibraryPage(title: string, signal: AbortSignal, page = 1, broad = false): Promise<TitlePage> {
   const q = titleQuery(title.trim(), broad);
   if (!q || !Number.isSafeInteger(page) || page < 1 || page > 50) return { books: [], more: false };
   const url = new URL(ENDPOINT);
@@ -107,10 +105,6 @@ export async function searchTitlePage(title: string, signal: AbortSignal, page =
   url.searchParams.set("fields", "title,author_name,first_publish_year");
   url.searchParams.set("limit", String(PAGE_SIZE));
   url.searchParams.set("page", String(page));
-  // Throttle foreground and background together, including after a rescan.
-  while (nextRequest > Date.now() && !signal.aborted) await pause(nextRequest - Date.now(), signal);
-  signal.throwIfAborted();
-  nextRequest = Date.now() + 1100;
   const response = await fetch(url, {
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
     mode: "cors", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store",
@@ -130,6 +124,19 @@ export async function searchTitlePage(title: string, signal: AbortSignal, page =
   return { books, more: page < 50 && data.docs.length === PAGE_SIZE && (count === undefined || page * PAGE_SIZE < count) };
 }
 
+async function waitForTitleSearch(signal: AbortSignal): Promise<void> {
+  // Throttle foreground and background together, including after a rescan.
+  while (nextRequest > Date.now() && !signal.aborted) await pause(nextRequest - Date.now(), signal);
+  signal.throwIfAborted();
+  nextRequest = Date.now() + 1100;
+}
+
+export async function searchTitlePage(title: string, signal: AbortSignal, page = 1, broad = false): Promise<TitlePage> {
+  if (!titleQuery(title, broad) || !Number.isSafeInteger(page) || page < 1 || page > 50) return { books: [], more: false };
+  await waitForTitleSearch(signal);
+  return openLibraryPage(title, signal, page, broad);
+}
+
 export function sameIdentity(a: BookIdentity, b: BookIdentity): boolean {
   return a.title === b.title && a.year === b.year && a.authors.length === b.authors.length
     && a.authors.every((name, i) => name === b.authors[i]);
@@ -137,6 +144,58 @@ export function sameIdentity(a: BookIdentity, b: BookIdentity): boolean {
 
 export async function searchOpenLibrary(title: string, signal: AbortSignal): Promise<BookIdentity[]> {
   return (await searchTitlePage(title, signal)).books;
+}
+
+interface ProviderBooks {
+  source: string;
+  books: BookIdentity[];
+  available: boolean;
+}
+
+async function keyedTitleSources(title: string, signal: AbortSignal): Promise<ProviderBooks[]> {
+  const response = await fetch("/api/device-title-search", {
+    method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  });
+  const data = await readResponse(response);
+  if (!data || typeof data !== "object" || !("providers" in data) || !Array.isArray(data.providers)
+      || data.providers.length > 2) throw new Error("Invalid provider response");
+  return data.providers.map(group => {
+    if (!group || !["Google Books", "Hardcover"].includes(group.source) || typeof group.available !== "boolean"
+        || !Array.isArray(group.books) || group.books.length > 12
+        || !group.books.every((book: unknown) => validIdentity(book) && book.source === group.source)) throw new Error("Invalid provider results");
+    return group as ProviderBooks;
+  });
+}
+
+export async function searchAvailableTitlePage(title: string, signal: AbortSignal, page = 1, broad = false): Promise<TitlePage> {
+  if (!titleQuery(title, broad)) return { books: [], more: false };
+  // The keyed adapters each return their top candidates once. Only Open Library exposes further pages.
+  if (page !== 1) return searchTitlePage(title, signal, page, broad);
+  await waitForTitleSearch(signal);
+  const [open, keyed] = await Promise.allSettled([
+    openLibraryPage(title, signal, 1, broad), keyedTitleSources(title.trim(), signal),
+  ]);
+  signal.throwIfAborted();
+  const groups: ProviderBooks[] = [{
+    source: "Open Library", available: open.status === "fulfilled", books: open.status === "fulfilled" ? open.value.books : [],
+  }, ...(keyed.status === "fulfilled" ? keyed.value : [{ source: "ShelfSend providers", available: false, books: [] }])];
+  if (!groups.some(group => group.available)) throw new Error("Search unavailable");
+  const books: BookIdentity[] = [];
+  // Interleave provider rankings so a second source's best match is visible on the first screen.
+  for (let i = 0; i < Math.max(...groups.map(group => group.books.length)); i++) {
+    for (const group of groups) {
+      const book = group.books[i];
+      if (book && !books.some(existing => sameIdentity(existing, book))) books.push(book);
+    }
+  }
+  return { books, more: open.status === "fulfilled" && open.value.more,
+    providers: groups.map(group => group.source + " · " + (group.available ? group.books.length : "unavailable")) };
+}
+
+async function availableSuggestions(title: string, signal: AbortSignal): Promise<BookIdentity[]> {
+  return (await searchAvailableTitlePage(title, signal)).books;
 }
 
 type Stored = { key: string; at: number; book: BookIdentity };
@@ -178,7 +237,7 @@ export class KindleIdentification {
   #working = false;
   constructor(readonly inventory: KindleInventorySnapshot,
     private readonly publish: (reviews: ReadonlyMap<string, DeviceBookReview>) => void,
-    private readonly lookup = searchOpenLibrary, private readonly store = sharedApprovals) {}
+    private readonly lookup = availableSuggestions, private readonly store = sharedApprovals) {}
 
   stop(): void { this.#abort.abort(); }
   get reviews(): ReadonlyMap<string, DeviceBookReview> {
@@ -250,13 +309,13 @@ export class KindleIdentification {
         const before = job.review;
         let choices: BookIdentity[] = [];
         let failed = false;
-        const cached = job.title && this.lookup === searchOpenLibrary ? recent.get(job.title) : undefined;
+        const cached = job.title && this.lookup === availableSuggestions ? recent.get(job.title) : undefined;
         if (cached && Date.now() - cached.at < 600000) choices = cached.choices;
         else if (job.title) {
           const title = job.title;
           try {
             choices = await this.lookup(title, signal);
-            if (!signal.aborted && this.lookup === searchOpenLibrary) {
+            if (!signal.aborted && this.lookup === availableSuggestions) {
               recent.set(title, { at: Date.now(), choices });
               if (recent.size > 256) recent.delete(recent.keys().next().value!);
             }

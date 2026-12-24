@@ -1,4 +1,4 @@
-import { automaticTitle, searchOpenLibrary, searchTitlePage, titleQuery } from "../../client/src/kindle/book-identification";
+import { automaticTitle, searchAvailableTitlePage, searchOpenLibrary, searchTitlePage, titleQuery } from "../../client/src/kindle/book-identification";
 import { describe, expect, it, vi } from "vitest";
 import {
   KindleKfxMetadataError,
@@ -186,6 +186,44 @@ describe("device book identification", () => {
       "2b0fb215-e960-4bf6-980e-3f24fa8e947b.azw", "notes.txt", "hidden/path.kfx", "a@example.org.kfx"]) {
       expect(automaticTitle(name)).toBeUndefined();
     }
+  });
+
+  it("preserves the Open Library baseline, merges configured sources, and compares provider counts", async () => {
+    const first = { title: "Quicksilver", authors: ["Callie Hart"], source: "Google Books" };
+    const other = { ...first, authors: ["Another writer"] };
+    let configured = false;
+    const fetcher = vi.fn(async (url: string | URL) => String(url).startsWith("/api/") ?
+      Response.json({ providers: configured ? [{ source: "Google Books", available: true, books: [first,other] }] : [] }) :
+      Response.json({docs:[{title:first.title, author_name:first.authors}]}));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const signal = new AbortController().signal;
+      const baseline = await searchAvailableTitlePage("Quicksilver", signal);
+      expect(baseline.providers).toEqual(["Open Library · 1"]);
+      configured = true;
+      const combined = await searchAvailableTitlePage("Quicksilver", signal);
+      expect(combined.providers).toEqual(["Open Library · 1", "Google Books · 2"]);
+      expect(combined.books.map(book => book.authors)).toEqual([first.authors,other.authors]);
+      expect(combined.books[1]?.source).toBe("Google Books");
+      expect(fetcher.mock.calls.filter(([url]) => String(url)==="/api/device-title-search")).toHaveLength(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("offers keyed matches during an Open Library outage and reports a total outage", async () => {
+    let available = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+      if (String(url).startsWith("https:")) throw new Error("offline");
+      return Response.json({providers:[{source:"Google Books", available, books:available ? [
+        {title:"Example", authors:["Writer"], source:"Google Books"}] : []}]});
+    }));
+    try {
+      const signal = new AbortController().signal;
+      const page = await searchAvailableTitlePage("Example", signal);
+      expect(page.books).toHaveLength(1);
+      expect(page.providers).toEqual(["Open Library · unavailable", "Google Books · 1"]);
+      available = false;
+      await expect(searchAvailableTitlePage("Example", signal)).rejects.toThrow("Search unavailable");
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("searches only the title field and retains distinct bounded choices for approval", async () => {

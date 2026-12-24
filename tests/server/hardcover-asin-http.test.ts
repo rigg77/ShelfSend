@@ -62,6 +62,32 @@ async function setup() {
 }
 
 describe("ASIN discovery and series HTTP integration", () => {
+  it("searches only configured device metadata providers and keeps partial results", async () => {
+    vi.stubEnv("SHELFSEND_DEVICE_TITLE_SEARCH", "1");
+    try {
+      const app = await setup();
+      const endpoint = new URL("/api/device-title-search", app.prefix);
+      const post = (title: string) => fetch(endpoint, { method: "POST", headers: {
+        "Content-Type": "application/json", Origin: endpoint.origin,
+      }, body: JSON.stringify({ title }) });
+      const search = vi.spyOn(CoverProviderClient.prototype, "searchMetadata").mockImplementation(async provider => {
+        if (provider === "hardcover") throw new Error("provider offline");
+        return [{ provider, candidateId: "sample", confidence: "low", metadata: {
+          title: "Quicksilver", authors: ["Callie Hart"], publishedAt: "2024-01-01",
+        } }];
+      });
+      expect((await post("/private/path")).status).toBe(400);
+      expect(search).not.toHaveBeenCalled();
+      expect((await (await post("Quicksilver")).json()).providers).toEqual([{source:"Hardcover", available:false, books:[]}]);
+      app.database.setCoverProviderCredential("google-books", "sample-test-key", 0);
+      const {providers} = await (await post("Quicksilver")).json();
+      expect(providers).toEqual([{source:"Google Books", available:true, books:[
+        {title:"Quicksilver", authors:["Callie Hart"], year:2024, source:"Google Books"}]},
+        {source:"Hardcover", available:false, books:[]}]);
+      expect(search.mock.calls.map(([id]) => id)).toEqual(["hardcover", "google-books", "hardcover"]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("passes the usable ASIN after a UUID to discovery, without rewriting the book", async () => {
     const app = await setup();
     const lookup = vi.spyOn(CoverProviderClient.prototype, "lookupHardcoverBook").mockResolvedValue({
