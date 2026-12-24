@@ -53,7 +53,7 @@ import {
 } from "./state";
 
 export interface AppViewHandlers {
-  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction) => boolean;
+  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction, afterReconcile?: () => void) => boolean;
   readonly onKindleCoverRequested?: (itemId: string) => Promise<KindleBookCover | undefined>;
   readonly onKoboConnect?: () => void | Promise<void>;
   readonly onKoboDisconnect?: () => void | Promise<void>;
@@ -1188,6 +1188,41 @@ export class AppView {
     (dialog.querySelector<HTMLElement>('button[data-ui-action="cancel-delete-library"]:not([disabled])') ?? dialog).focus();
   }
 
+  #openDeviceEditor(id: string, token: number, remaining: { id: string; token: number }[], manual = false): void {
+    const snapshot = this.#catalog.snapshot;
+    const item = snapshot.kindleInventory?.items.find((entry) => entry.id === id);
+    const review = snapshot.deviceBookReviews?.get(id);
+    const current = () => !this.#disposed && this.#state.device.kind === "ready"
+      && this.#state.catalogInventoryState === "ready" && this.#catalog.snapshot.filters.view === "on-kindle"
+      && this.#catalog.snapshot.deviceBookReviews?.get(id)?.token === token;
+    if (!item || !review || !this.deviceTitleSearch || this.#deviceEditor || !current()) return;
+    const openNext = () => {
+      // A fresh scan assigns new review tokens, even if it reuses the same USB handles.
+      const reviews = this.#catalog.snapshot.deviceBookReviews;
+      const index = remaining.findIndex((entry) => {
+        const next = reviews?.get(entry.id);
+        return next?.token === entry.token && !next.approved && next.state !== "dismissed";
+      });
+      const next = remaining[index];
+      if (next) this.#openDeviceEditor(next.id, next.token, remaining.slice(index + 1));
+    };
+    this.#deviceEditor = editDeviceMetadata({
+      id, filename: item.filename, review, manual, current, hasNext: remaining.length > 0,
+      approve: (book) => this.#handlers.onDeviceBookAction?.(
+        { id, token, action: "identify", book }, remaining.length ? openNext : undefined,
+      ) === true,
+      closed: () => {
+        this.#deviceEditor = undefined;
+        window.queueMicrotask(() => {
+          if (this.#deviceEditor) return;
+          const row = [...this.#root.querySelectorAll<HTMLElement>("[data-kindle-object-id]")]
+            .find((el) => el.dataset.kindleObjectId === id);
+          row?.querySelector<HTMLButtonElement>("[data-device-book-action]")?.focus({ preventScroll: true });
+        });
+      },
+    });
+  }
+
   #bindCatalogResultActions(scope: ParentNode = this.#root): void {
     scope.querySelectorAll<HTMLButtonElement>("button[data-device-book-action]").forEach((button) => button.addEventListener("click", () => {
       const id = button.closest<HTMLElement>("[data-kindle-object-id]")?.dataset.kindleObjectId;
@@ -1200,24 +1235,14 @@ export class AppView {
         this.#handlers.onDeviceBookAction?.({ id, token, action });
         return;
       }
-      const item = this.#catalog.snapshot.kindleInventory?.items.find((entry) => entry.id === id);
-      if (!item || !this.deviceTitleSearch || this.#deviceEditor) return;
-      this.#deviceEditor = editDeviceMetadata({
-        id, filename: item.filename, review, manual: action === "manual",
-        current: () => !this.#disposed && this.#state.device.kind === "ready"
-          && this.#state.catalogInventoryState === "ready"
-          && this.#catalog.snapshot.filters.view === "on-kindle"
-          && this.#catalog.snapshot.deviceBookReviews?.get(id)?.token === token,
-        approve: (book) => this.#handlers.onDeviceBookAction?.({ id, token, action: "identify", book }) === true,
-        closed: () => {
-          this.#deviceEditor = undefined;
-          window.queueMicrotask(() => {
-            const row = [...this.#root.querySelectorAll<HTMLElement>("[data-kindle-object-id]")]
-              .find((el) => el.dataset.kindleObjectId === id);
-            row?.querySelector<HTMLButtonElement>("[data-device-book-action]")?.focus({ preventScroll: true });
-          });
-        },
+      const items = this.#catalog.snapshot.kindleInventory?.items ?? [];
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0) return;
+      const remaining = [...items.slice(index + 1), ...items.slice(0, index)].flatMap((item) => {
+        const next = this.#catalog.snapshot.deviceBookReviews?.get(item.id);
+        return next && !next.approved && next.state !== "dismissed" ? [{ id: item.id, token: next.token }] : [];
       });
+      this.#openDeviceEditor(id, token, remaining, action === "manual");
     }));
     scope.querySelector<HTMLButtonElement>('button[data-ui-action="continue-kindle-scan"]')?.addEventListener("click", () => {
       if (this.#catalog.snapshot.sendBusy || this.#catalog.snapshot.bulkActionBusy) return;

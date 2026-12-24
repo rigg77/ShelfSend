@@ -14,7 +14,7 @@ export interface DeviceEditor {
 /** The device version of the metadata editor is a draft held entirely by the
  * dialog. It has no catalog ID, mutation API, file handle or transfer hooks. */
 export function editDeviceMetadata(options: {
-  id: string; filename: string; review: DeviceBookReview; manual?: boolean;
+  id: string; filename: string; review: DeviceBookReview; manual?: boolean; hasNext?: boolean;
   current: () => boolean;
   approve: (book: BookIdentity) => boolean;
   closed: () => void;
@@ -63,6 +63,7 @@ export function editDeviceMetadata(options: {
   const status = get('[role="status"]');
   const error = get(".device-error");
   const save = get<HTMLButtonElement>(".primary");
+  if (options.hasNext) save.textContent = "Approve and next";
   const more = get<HTMLButtonElement>(".more");
   const broaden = get<HTMLButtonElement>(".broaden");
   get("#device-filename").textContent = options.filename;

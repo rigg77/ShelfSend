@@ -1042,6 +1042,47 @@ describe("AppController local conversion flow", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it("approves one device file at a time and advances through the remaining reviews once", async () => {
+    const app = harness(true, {}, api => {
+      vi.mocked(api.getStatus).mockResolvedValue({ available: true, state: "ready", settingsMode: "read-write", database: "ready", cache: "ready", deviceTitleSearch: true });
+    });
+    const files = [41, 42, 43].map(handle => {
+      const filename = `B0123456${handle}_EBOK.kfx`;
+      return { handle, storageId: 0x10001, parentHandle: 0x37, objectFormat: 0xb00a,
+        protectionStatus: 0, associationType: 0, size: 8500, filename, relativePath: filename,
+        depth: 1, kind: "file" as const, metadataAdjusted: false, modificationDate: "20261222T141532",
+        bookMetadataState: "skipped-unsupported-format" as const };
+    });
+    const base = completeKindleInventory(files);
+    vi.mocked(app.connection.refreshInventory).mockResolvedValue({ ...base, bookMetadata: {
+      ...base.bookMetadata!, attemptedObjectCount: 0, parsedObjectCount: 0, enrichedObjectCount: 0,
+      skippedObjectCount: files.length, status: "partial", truncated: true, truncationReasons: ["unsupported-format"],
+    } });
+    await vi.waitFor(() => expect(app.root.querySelector('[data-book-id="book-1"]')).not.toBeNull());
+    await app.controller.connect("catalog");
+    app.root.querySelector<HTMLButtonElement>('.library-nav [data-ui-view="on-kindle"]')!.click();
+    const actions = () => [...app.root.querySelectorAll<HTMLButtonElement>('[data-device-book-action="manual"]')];
+    await vi.waitFor(() => expect(actions()).toHaveLength(3));
+    const names = actions().map(button => button.closest("li")!.querySelector("dd")!.textContent);
+    actions()[1]!.click();
+    for (const [step, index] of [1, 2, 0].entries()) {
+      await vi.waitFor(() => expect(document.querySelector("#device-filename")?.textContent).toBe(names[index]));
+      const dialog = document.querySelector(".device-metadata-editor")!;
+      const save = dialog.querySelector<HTMLButtonElement>(".primary")!;
+      expect(save.textContent).toBe(step < 2 ? "Approve and next" : "Approve match");
+      expect(save.disabled).toBe(true);
+      const title = dialog.querySelector<HTMLInputElement>("#device-title")!;
+      const authors = dialog.querySelector<HTMLTextAreaElement>("#device-authors")!;
+      title.value = "Local title " + index;
+      authors.value = "An Author";
+      authors.dispatchEvent(new Event("input"));
+      save.click();
+      await vi.waitFor(() => expect(actions()).toHaveLength(2 - step));
+    }
+    expect(document.querySelector(".device-metadata-editor")).toBeNull();
+    expect(app.connection.sendAzW3AndRefreshInventory).not.toHaveBeenCalled();
+  });
+
   it("reviews a KFX filename through the connected controller and retires the decision after a file change", async () => {
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
     const app = harness(true);
