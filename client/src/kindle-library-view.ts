@@ -61,16 +61,17 @@ type DeviceBookReview = import("./kindle/book-identification").DeviceBookReview;
 function renderDeviceBookReview(review: DeviceBookReview): string {
   const button = (action: string, label: string) =>
     `<button type="button" data-device-book-action="${action}" data-token="${review.token}">${label}</button>`;
+  const warning = review.sharedError ? "<p>Shared approvals need a fresh scan. Check your connection to ShelfSend.</p>" : "";
   if (review.approved) {
-    return `<div class="kindle-identify"><strong>Identified by you</strong> · ${review.remembered ? "Saved in this browser" : "This scan only"}
-      <div class="kindle-identify-actions">${button("search", "Edit metadata")}${button("undo", "Undo")}</div></div>`;
+    return `<div class="kindle-identify"><strong>Identified by you</strong> · ${review.shared ? "Saved to ShelfSend" : review.remembered ? "Saved in this browser" : "This scan only"}
+      ${warning}<div class="kindle-identify-actions">${button("search", "Edit metadata")}${button("undo", "Undo")}</div></div>`;
   }
   const text = review.state === "pending" ? "Searching Open Library…"
     : review.state === "failed" ? "Open Library unavailable"
     : review.state === "review" ? "Suggested matches"
     : review.state === "dismissed" ? "Suggestions dismissed" : "No match yet";
   const first = review.choices[0];
-  return `<div class="kindle-identify"><strong>${text}</strong>${review.storageWarning ? "<p>Undo applies only to this scan. Browser storage is unavailable.</p>" : ""}
+  return `<div class="kindle-identify"><strong>${text}</strong>${warning}${review.storageWarning ? "<p>Undo applies only to this scan. Browser storage is unavailable.</p>" : ""}
     ${first ? `<p>${escapeHtml(first.title)} · ${escapeHtml(first.authors.join(", "))}</p>` : ""}
     <div class="kindle-identify-actions">${button("search", first ? "Review metadata" : "Search by title")}
       ${first ? button("dismiss", "Dismiss") : button("manual", "Enter manually")}</div></div>`;

@@ -53,7 +53,7 @@ import {
 } from "./state";
 
 export interface AppViewHandlers {
-  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction, afterReconcile?: () => void) => boolean;
+  readonly onDeviceBookAction?: (request: import("./kindle/book-identification").DeviceBookAction, afterReconcile?: () => void) => Promise<boolean>;
   readonly onKindleCoverRequested?: (itemId: string) => Promise<KindleBookCover | undefined>;
   readonly onKoboConnect?: () => void | Promise<void>;
   readonly onKoboDisconnect?: () => void | Promise<void>;
@@ -1208,7 +1208,7 @@ export class AppView {
     };
     this.#deviceEditor = editDeviceMetadata({
       id, filename: item.filename, review, manual, current, hasNext: remaining.length > 0,
-      approve: (book) => this.#handlers.onDeviceBookAction?.(
+      approve: async (book) => await this.#handlers.onDeviceBookAction?.(
         { id, token, action: "identify", book }, remaining.length ? openNext : undefined,
       ) === true,
       closed: () => {

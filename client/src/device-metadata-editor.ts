@@ -16,7 +16,7 @@ export interface DeviceEditor {
 export function editDeviceMetadata(options: {
   id: string; filename: string; review: DeviceBookReview; manual?: boolean; hasNext?: boolean;
   current: () => boolean;
-  approve: (book: BookIdentity) => boolean;
+  approve: (book: BookIdentity) => boolean | Promise<boolean>;
   closed: () => void;
 }, lookup = searchTitlePage): DeviceEditor {
   const dialog = document.createElement("dialog");
@@ -67,6 +67,7 @@ export function editDeviceMetadata(options: {
   const more = get<HTMLButtonElement>(".more");
   const broaden = get<HTMLButtonElement>(".broaden");
   get("#device-filename").textContent = options.filename;
+  let saving = false;
   let choices: BookIdentity[] = [];
   let selected: BookIdentity | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -91,7 +92,7 @@ export function editDeviceMetadata(options: {
   function validate() {
     const book = draft();
     error.textContent = "";
-    save.disabled = !validIdentity(book);
+    save.disabled = saving || !validIdentity(book);
     if (save.disabled && book.title && book.authors.length) error.textContent = "Enter a title and up to eight authors, each under 161 characters.";
     results.querySelectorAll("button").forEach((button, i) => button.setAttribute("aria-pressed", String(book === choices[i])));
   }
@@ -185,11 +186,21 @@ export function editDeviceMetadata(options: {
   broaden.addEventListener("click", () => { broad = !broad; schedule(true); });
   title.addEventListener("input", validate);
   authors.addEventListener("input", validate);
-  save.addEventListener("click", () => {
+  save.addEventListener("click", async () => {
     const book = draft();
     if (closed || !options.current()) return close();
-    if (validIdentity(book) && options.approve(book)) close();
-    else error.textContent = "Check the details and wait for the current scan to finish.";
+    if (saving || !validIdentity(book)) return;
+    saving = true;
+    save.disabled = true;
+    try {
+      if (await options.approve(book)) return close();
+    } catch {
+      // Keep the draft open so the user can retry.
+    } finally {
+      saving = false;
+      if (!closed) validate();
+    }
+    error.textContent = "Could not save the match. Check the connection and scan again.";
   });
   dialog.addEventListener("cancel", close);
   dialog.addEventListener("close", close);

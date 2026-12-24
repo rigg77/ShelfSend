@@ -100,3 +100,19 @@ export async function derivePseudonymousKindleIdentity(
     stability: secret.stability,
   };
 }
+
+/** Instance-scoped key for shared book approvals only. Other USB operations retain their browser-local identity. */
+export async function approvalIdentityForDevice(serial: string | undefined, vendor: number, product: number):
+Promise<((namespace: string) => Promise<string>) | undefined> {
+  const value = serial?.trim();
+  if (!value || /^(unknown|none|null|n\/a|0+|f+)$/i.test(value) || !globalThis.crypto?.subtle) return;
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(
+    `shelfsend-file-approval-v1\u0000${vendor}\u0000${product}\u0000${value}`),
+    {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+  return async namespace => {
+    if (!/^[a-f0-9]{64}$/.test(namespace)) throw new Error("Invalid ShelfSend instance.");
+    const digest = await crypto.subtle.sign("HMAC", key, encoder.encode(namespace));
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  };
+}

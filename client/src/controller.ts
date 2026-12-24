@@ -127,6 +127,7 @@ export interface ConnectedKindlePort {
   /** Opaque, in-memory-only digest of a device serial, when available. */
   readonly identityKey?: string;
   readonly identityKeyStability?: KindleIdentityStability;
+  readonly approvalIdentity?: (namespace: string) => Promise<string>;
   readonly readyForSend: boolean;
   readonly latestInventory?: KindleInventorySnapshot;
   /** Optional, read-only device-file art. Never uses catalog matching or cover providers. */
@@ -726,13 +727,15 @@ export class AppController {
       onCatalogConnectRequested: () => this.connect("catalog"),
       onCatalogDisconnectRequested: () => this.disconnect(),
       onKindleScanRequested: () => this.refreshKindleInventory(),
-      onDeviceBookAction: (request, afterReconcile) => {
+      onDeviceBookAction: async (request, afterReconcile) => {
         const session = this.#identification;
         if (!session || this.#hardwareBusy || this.#state.catalogInventoryState !== "ready"
           || !this.#connection || this.#connection.closed || session.inventory !== this.#rawCatalogInventory) return false;
-        const changed = session.choose(request);
-        if (changed) void this.#queueConnectedCatalogReconciliation().then(() => {
-          if (this.#identification === session && !this.#hardwareBusy) afterReconcile?.();
+        const oldApproval = session.reviews.get(request.id)?.approved;
+        const changed = await session.chooseShared(request);
+        if (session !== this.#identification || session.inventory !== this.#rawCatalogInventory) return false;
+        if (changed || session.reviews.get(request.id)?.approved !== oldApproval) void this.#queueConnectedCatalogReconciliation().then(() => {
+          if (changed && this.#identification === session && !this.#hardwareBusy) afterReconcile?.();
         });
         return changed;
       },
@@ -3722,7 +3725,7 @@ export class AppController {
           if (this.#identification === session && this.#isActiveConnection(epoch, connection)
             && this.#rawCatalogInventory === inventory) this.#view.setDeviceBookReviews(reviews);
         });
-        await session.prepare(connection.identityKeyStability === "installation" ? connection.identityKey : undefined);
+        await session.prepare(connection.identityKeyStability === "installation" ? connection.identityKey : undefined, connection.approvalIdentity, signal);
         signal?.throwIfAborted();
         if (!this.#isActiveConnection(epoch, connection)) return { complete: false, activeProfileComplete: false };
         this.#identification = session;

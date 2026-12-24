@@ -1,3 +1,4 @@
+import { KindleApprovals } from "./kindle-approvals.js";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, open, readFile, stat, type FileHandle } from "node:fs/promises";
@@ -232,6 +233,7 @@ export class CatalogHttpServer {
   private readonly rateWindows = new Map<string, { startedAt: number; count: number }>();
   private readonly coverProviders: CoverProviderClient;
   // Only an explicitly opted-in deployment permits browser lookups.
+  private approvalStore?: KindleApprovals;
   private readonly deviceTitleSearch = process.env.SHELFSEND_DEVICE_TITLE_SEARCH === "1";
   private readonly metadataLookupWorker: MetadataLookupWorker;
   private readonly metadataCandidates = new Map<string, CachedMetadataCandidate>();
@@ -441,6 +443,31 @@ export class CatalogHttpServer {
     segments: string[],
   ): Promise<void> {
     const method = request.method ?? "GET";
+    if (this.deviceTitleSearch && segments[0] === "kindle-approvals" && segments.length === 2) {
+      const store = this.approvalStore ??= new KindleApprovals(this.database.database);
+      if (method === "GET" && segments[1] === "instance") {
+        sendJson(response, 200, { namespace: store.namespace });
+        return;
+      }
+      if (method === "POST" && (segments[1] === "lookup" || segments[1] === "save")) {
+        const input = objectValue(await readJson(request, Math.min(this.options.maxJsonBodyBytes, 256 * 1024)));
+        try {
+          if (segments[1] === "lookup") {
+            requireOnlyFields(input, ["entries"]);
+            sendJson(response, 200, { entries: store.lookup(input.entries) });
+          } else {
+            requireOnlyFields(input, ["key", "revision", "book"]);
+            const result = store.save(input);
+            sendJson(response, result.saved ? 200 : 409, result.record);
+          }
+        } catch (error) {
+          if (error instanceof TypeError) throw new HttpError(400, "invalid_request", error.message);
+          if (error instanceof RangeError) throw new HttpError(507, "approval_capacity", error.message);
+          throw error;
+        }
+        return;
+      }
+    }
     if (method === "GET" && segments.length === 1 && segments[0] === "status") {
       sendJson(response, 200, { ...this.status(), ...(this.deviceTitleSearch ? { deviceTitleSearch: true } : {}) });
       return;

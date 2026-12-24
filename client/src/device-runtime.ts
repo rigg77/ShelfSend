@@ -10,7 +10,7 @@ import {
   acquireKindleDeviceLease,
   createKindleModificationDateProbe,
   createKindleMetadataCache,
-  derivePseudonymousKindleIdentity,
+  approvalIdentityForDevice, derivePseudonymousKindleIdentity,
   KindlePartialObjectProbeError,
   presentKindlePartialObjectProbeResult,
   runKindlePartialObjectProbe,
@@ -478,6 +478,7 @@ export class ConnectedKindle {
     identityKeyStability?: KindleIdentityStability,
     developmentPartialObjectProbeEnabled = false,
     coverCache: KindleCoverCache = defaultKindleCoverCache,
+    readonly approvalIdentity?: (namespace: string) => Promise<string>,
   ) {
     this.device = device;
     this.details = Object.freeze({ ...details });
@@ -1428,6 +1429,8 @@ export async function openKindle(
       identity?.stability,
       enableDevelopmentPartialObjectProbe,
       coverCache,
+      await approvalIdentityForDevice(mtpSerialNumber, device.vendorId, device.productId)
+        ?? await approvalIdentityForDevice(device.serialNumber, device.vendorId, device.productId),
     );
   } catch (error) {
     if (session?.isOpen) {

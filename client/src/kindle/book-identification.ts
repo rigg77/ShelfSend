@@ -1,18 +1,18 @@
 import { isKindleReadableBookFilename, type KindleInventoryObject, type KindleInventorySnapshot } from "./inventory";
 import { hasSufficientKindleObjectDistinguishability } from "./matching";
 
-export interface BookIdentity {
-  readonly title: string;
-  readonly authors: readonly string[];
-  readonly source: "Open Library" | "Kindle" | "Manual";
-  readonly year?: number;
-}
+import { APPROVAL_BATCH, validIdentity, type BookIdentity, type ApprovalRecord } from "../../../shared/kindle-approvals";
+import { sharedApprovals } from "./shared-approvals";
+export { validIdentity, type BookIdentity } from "../../../shared/kindle-approvals";
+
 export interface DeviceBookReview {
   readonly token: number;
   readonly state: "pending" | "review" | "approved" | "missing" | "failed" | "dismissed";
   readonly choices: readonly BookIdentity[];
   readonly approved?: BookIdentity;
   readonly remembered?: boolean;
+  readonly shared?: boolean;
+  readonly sharedError?: boolean;
   readonly storageWarning?: boolean;
   readonly hint?: string;
 }
@@ -32,12 +32,6 @@ const MAX = 2000;
 const DAY = 86400000;
 const clean = (s: unknown, max: number): s is string => typeof s === "string" && s.length <= max
   && !!s.trim() && !/[\p{Cc}\p{Cf}]/u.test(s);
-export function validIdentity(book: BookIdentity): boolean {
-  return !!book && clean(book.title, 300) && Array.isArray(book.authors)
-    && book.authors.length > 0 && book.authors.length <= 8 && book.authors.every((author) => clean(author, 160))
-    && ["Open Library", "Kindle", "Manual"].includes(book.source);
-}
-
 // Only recognizable titles go to the provider. Keep opaque IDs local.
 // A human can still supply a short title or correct an ambiguous filename.
 function validTitle(value: unknown): value is string {
@@ -154,9 +148,9 @@ function saved(): Stored[] {
   } catch { return []; }
 }
 
-async function storageKey(device: string | undefined, file: KindleInventoryObject): Promise<string | undefined> {
+async function storageKey(device: string | undefined, file: KindleInventoryObject, portable = false): Promise<string | undefined> {
   if (!device || !/^[a-f0-9]{64}$/iu.test(device) || !file.modificationDate || !globalThis.crypto?.subtle) return undefined;
-  const data = [device, file.storageId, file.relativePath, file.objectFormat, file.size,
+  const data = portable ? ["shared-v1", device, file.storageId, file.relativePath, file.objectFormat, file.size, file.modificationDate] : [device, file.storageId, file.relativePath, file.objectFormat, file.size,
     file.modificationDate, file.kfxTitleChoices, file.title, file.authors, file.identifiers];
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -165,7 +159,7 @@ async function storageKey(device: string | undefined, file: KindleInventoryObjec
 // Re-enumeration after a send must not repeatedly look up the same title.
 // Retain suggestions briefly in memory only. Explicit searches always refresh.
 const recent = new Map<string, { at: number; choices: BookIdentity[] }>();
-type Job = { handle: number; key?: string; review: DeviceBookReview; title?: string };
+type Job = { shared?: ApprovalRecord; handle: number; key?: string; review: DeviceBookReview; title?: string };
 let sequence = 0;
 let nextRequest = 0;
 function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -184,7 +178,7 @@ export class KindleIdentification {
   #working = false;
   constructor(readonly inventory: KindleInventorySnapshot,
     private readonly publish: (reviews: ReadonlyMap<string, DeviceBookReview>) => void,
-    private readonly lookup = searchOpenLibrary) {}
+    private readonly lookup = searchOpenLibrary, private readonly store = sharedApprovals) {}
 
   stop(): void { this.#abort.abort(); }
   get reviews(): ReadonlyMap<string, DeviceBookReview> {
@@ -194,7 +188,7 @@ export class KindleIdentification {
     return new Map(Array.from(this.#jobs.values(), (job) => [job.handle, job.review.approved]));
   }
 
-  async prepare(stableDevice?: string): Promise<void> {
+  async prepare(stableDevice?: string, approvalIdentity?: (namespace: string) => Promise<string>, lifetime?: AbortSignal): Promise<void> {
     if (this.inventory.status !== "complete" || this.inventory.issueCount !== 0
       || this.inventory.bookMetadata?.status !== "partial") return;
     const paths = new Map<string, number>();
@@ -215,6 +209,34 @@ export class KindleIdentification {
         handle: file.handle, key, title, review: { state, token: ++sequence, choices, approved, remembered: !!approved, hint: title },
       });
     });
+    if (!approvalIdentity || !files.length) return;
+    const signal = lifetime ? AbortSignal.any([this.#abort.signal, lifetime]) : this.#abort.signal;
+    const shareable = files.filter(file => !!file.modificationDate);
+    if (!shareable.length) return;
+    try {
+      const deviceKey = await approvalIdentity(await this.store.instance(signal));
+      for (let start = 0; start < shareable.length; start += APPROVAL_BATCH) {
+        const batch = shareable.slice(start, start + APPROVAL_BATCH);
+        const entries = await Promise.all(batch.map(async file => {
+          // Handles and parser output can differ between scans. Bind only to live, portable MTP file evidence.
+          const key = await storageKey(deviceKey, file, true);
+          if (!key) throw new Error("No portable file evidence.");
+          const job = this.#jobs.get("mtp-" + file.handle.toString(16).padStart(8, "0"))!;
+          return { job, key, legacy:job.review.approved };
+        }));
+        const records = await this.store.lookup(entries.map(({key,legacy}) => ({key,legacy})), signal);
+        entries.forEach(({job}, i) => this.applyShared(job, records[i]!));
+      }
+    } catch {
+      for (const file of shareable) {
+        const job = this.#jobs.get("mtp-" + file.handle.toString(16).padStart(8, "0"))!;
+        if (!job.shared) {
+          const previous = job.review;
+          job.review = { ...previous, approved: undefined, remembered: false, sharedError: true,
+            state: previous.approved ? (job.title ? "pending" : "missing") : previous.state };
+        }
+      }
+    }
   }
 
   async run(): Promise<void> {
@@ -245,10 +267,43 @@ export class KindleIdentification {
         }
         if (signal.aborted) return;
         if (job.review !== before) continue;
-        job.review = { token: before.token, hint: job.title, state: failed ? "failed" : choices.length ? "review" : "missing", choices };
+        job.review = { ...before, token: before.token, hint: job.title, state: failed ? "failed" : choices.length ? "review" : "missing", choices };
         this.publish(this.reviews);
       }
     } finally { this.#working = false; }
+  }
+
+  private applyShared(job: Job, record: ApprovalRecord): void {
+    job.shared = record;
+    const before = job.review;
+    const approved = record.book ?? undefined;
+    job.review = { ...before, approved, shared: !!approved, remembered: !!approved, sharedError:false,
+      state: approved ? "approved" : before.approved ? (before.choices.length ? "review" : job.title ? "pending" : "missing") : before.state };
+  }
+
+  async chooseShared(request: DeviceBookAction): Promise<boolean> {
+    const job = this.#jobs.get(request.id);
+    if (!job || this.#abort.signal.aborted || job.review.token !== request.token) return false;
+    if (request.action !== "identify" && request.action !== "approve" && request.action !== "undo") return this.choose(request);
+    if (job.review.sharedError && !job.shared) return false;
+    if (!job.shared) return this.choose(request);
+    const book = request.action === "undo" ? null : request.action === "identify" ? request.book : job.review.choices[request.index ?? -1];
+    if (book !== null && !validIdentity(book)) return false;
+    try {
+      const result = await this.store.save(job.shared, book ?? null, this.#abort.signal);
+      if (this.#abort.signal.aborted || job.review.token !== request.token) return false;
+      if (result.saved) this.choose(request);
+      this.applyShared(job, result.record);
+      job.review = {...job.review, token: ++sequence, sharedError: !result.saved};
+      this.publish(this.reviews);
+      return result.saved;
+    } catch {
+      if (!this.#abort.signal.aborted) {
+        job.review = {...job.review, sharedError:true};
+        this.publish(this.reviews);
+      }
+      return false;
+    }
   }
 
   choose(request: DeviceBookAction): boolean {

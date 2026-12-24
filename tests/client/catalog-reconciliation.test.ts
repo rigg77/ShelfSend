@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
 
+import { approvalIdentityForDevice } from "../../client/src/kindle/device-identity";
+import { KindleApprovals } from "../../server/kindle-approvals";
+import { DatabaseSync } from "node:sqlite";
+import type { ApprovalRecord, BookIdentity } from "../../shared/kindle-approvals";
 import { editDeviceMetadata } from "../../client/src/device-metadata-editor";
 import { KindleIdentification } from "../../client/src/kindle/book-identification";
 import { webcrypto } from "node:crypto";
@@ -974,6 +978,40 @@ describe("catalog/Kindle reconciliation", () => {
     const check = (input = snapshot, opts = options) => reconcileCatalogIndexes(catalog, input, opts);
     return { catalog, decisions, options, objects, snapshot, check };
   }
+
+  it("migrates a browser approval once and recognizes the same file on a second computer", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const db = new DatabaseSync(":memory:");
+    try {
+      const table = new KindleApprovals(db);
+      const store = {
+        instance: async () => table.namespace,
+        lookup: async (entries: {key:string; legacy?:BookIdentity}[]) => table.lookup(entries),
+        save: async (record:ApprovalRecord, book:BookIdentity|null) => table.save({...record,book}),
+      };
+      const { snapshot, objects } = await kfxFixture();
+      const start = (size=objects[0]!.size) => new KindleIdentification(
+        {...snapshot,objects:[{...objects[0]!,size}]}, vi.fn(),vi.fn(async () => []),store);
+      const id = "mtp-00000064", mac = "a".repeat(64), other = "b".repeat(64);
+      const book = {title:"An example",authors:["Writer"],source:"Manual" as const};
+      const local = start(); await local.prepare(mac);
+      expect(local.choose({id,token:local.reviews.get(id)!.token,action:"identify",book})).toBe(true);
+      const hardware = await approvalIdentityForDevice("Sample-Serial-123",0x1949,0x9981);
+      expect(hardware).toBeDefined();
+      const migrated = start(); await migrated.prepare(mac,hardware);
+      expect(migrated.reviews.get(id)).toMatchObject({shared:true,approved:book});
+      const second = start(); await second.prepare(other,await approvalIdentityForDevice("Sample-Serial-123",0x1949,0x9981));
+      expect(second.reviews.get(id)).toMatchObject({shared:true,approved:book});
+      const unrelated = start(); await unrelated.prepare(other,await approvalIdentityForDevice("Other reader",0x1949,0x9981));
+      expect(unrelated.reviews.get(id)?.approved).toBeUndefined();
+      const changed = start(objects[0]!.size+1); await changed.prepare(other,hardware);
+      expect(changed.reviews.get(id)?.approved).toBeUndefined();
+      expect(await second.chooseShared({id,token:second.reviews.get(id)!.token,action:"undo"})).toBe(true);
+      const revisit = start(); await revisit.prepare(mac,hardware);
+      expect(revisit.reviews.get(id)?.approved).toBeUndefined();
+      expect(await approvalIdentityForDevice(undefined,0x1949,0x9981)).toBeUndefined();
+    } finally { db.close(); vi.unstubAllGlobals(); }
+  });
 
   it("identifies a book outside the catalog only on approval and rechecks the device evidence", async () => {
     const { catalog, snapshot, options, objects } = await kfxFixture();
