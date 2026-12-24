@@ -5,7 +5,9 @@ import {
   MTP_OBJECT_FORMAT_ASSOCIATION,
 } from "../../client/src/kindle/kindle-device";
 import { FakeKindleObjectStore, objectInfo } from "./fake-store";
-import { matchingKfxMetadataFixture } from "./kfx-fixtures";
+import { createKindleMetadataCache } from "../../client/src/kindle/metadata-cache";
+import { kindleInventoryToDeviceMetadataCacheEntries } from "../../client/src/kindle/device-metadata-cache";
+import { matchingKfxMetadataFixture, kfxContainer, kfxEntity, ionObject, ionString } from "./kfx-fixtures";
 
 function device(store: FakeKindleObjectStore): KindleDevice {
   return new KindleDevice(store, {
@@ -77,7 +79,7 @@ describe("exact bounded KFX sidecar metadata", () => {
   it("leaves AZW8 off in the trial and rejects shared KFX and AZW8 sidecar names", async () => {
     const store = new FakeKindleObjectStore();
     addKfxSidecar(store);
-    const options = { kfxSidecarMetadata: { kfxOnly: true } };
+    const options = { kfxSidecarMetadata: { kfxOnly: true, bookFallback: true } };
     const first = await device(store).inventory(options);
     expect(first.bookMetadata?.kfx).toMatchObject({ total: 0, otherUnknown: 1 });
     store.objects.set(15, objectInfo(15, { parentHandle: 10, filename: "Exact Book.kfx" }));
@@ -97,8 +99,8 @@ describe("exact bounded KFX sidecar metadata", () => {
     if (stage === "parse") store.objectData.set(14, new Uint8Array(data.length));
     const snapshot = await device(store).inventory({ kfxSidecarMetadata: { kfxOnly: true } });
     const reason = {
-      assets: "assets folder missing or ambiguous", metadata: "metadata.kfx missing or ambiguous",
-      read: "metadata read", parse: "KFX_METADATA_INVALID_CONTAINER",
+      assets: "assets folder missing", metadata: "metadata.kfx missing",
+      read: "metadata read", parse: "missing CONT signature",
     }[stage];
     expect(snapshot.bookMetadata?.status).toBe("partial");
     expect(snapshot.bookMetadata?.kfx?.failures).toEqual({ [reason]: 1 });
@@ -308,5 +310,183 @@ describe("exact bounded KFX sidecar metadata", () => {
     await expect(device(disconnected).inventory({
       kfxSidecarMetadata: {},
     })).rejects.toMatchObject({ code: "USB_DEVICE_DISCONNECTED" });
+  });
+});
+
+const trial = { kfxSidecarMetadata: { kfxOnly: true, bookFallback: true } };
+
+function smallBook(store: FakeKindleObjectStore, handle = 11, filename = "Exact Book.kfx") {
+  const bytes = matchingKfxMetadataFixture();
+  store.objects.set(handle, objectInfo(handle, { parentHandle: 10, filename, compressedSize: bytes.length }));
+  store.objectData.set(handle, bytes);
+  return bytes;
+}
+
+describe("bounded KFX book fallback", () => {
+  it("prefers valid sidecars, charges failed reads, and keeps unavailable matches unknown", async () => {
+    const store = new FakeKindleObjectStore();
+    const bytes = addKfxSidecar(store);
+    bytes[4] = 2;
+    smallBook(store);
+    const scan = async () => reconcileCatalogIndexes([{
+      profileId: "library", generatedAt: "2026-09-03T12:00:00Z",
+      entries: [{
+        bookId: "another", sourceFilename: "Another.epub", sourceFormat: "EPUB", sourceSize: 123,
+        contentHash: "a".repeat(64), identifiers: [], title: "Another", authors: ["Someone Else"], deliveries: [],
+      }],
+    }], await device(store).inventory(trial), { deviceLabel: "Kindle" });
+    expect((await scan()).statuses.get("another")).toBe("not-on-kindle");
+    expect(store.readRequests.map(r => r.handle)).toEqual([14]);
+    store.objectData.set(14, new Uint8Array(bytes.length));
+    const snapshot = await device(store).inventory(trial);
+    expect(snapshot.bookMetadata).toMatchObject({
+      readByteCount: 2 * bytes.length, budgetedByteCount: 2 * bytes.length,
+      kfx: { usable: 1, failed: 0, fallback: { attempted: 1, recovered: 1 } },
+    });
+    expect(store.readRequests.slice(1)).toEqual([14, 11].map(handle => ({ handle, maxBytes: bytes.length })));
+    expect(kindleInventoryToDeviceMetadataCacheEntries(snapshot)).toEqual([]);
+    expect((await scan()).statuses.get("another")).toBe("not-on-kindle");
+    store.objectData.set(11, new Uint8Array(bytes.length));
+    const broken = await scan();
+    expect(broken.statuses.get("another")).toBe("unknown");
+    expect(broken.inventory.metadata?.kfx?.fallback?.failures).toEqual({ "missing CONT signature": 1 });
+    expect(store.deletedHandles).toEqual([]);
+    expect(store.createRequests).toEqual([]);
+    expect(store.rangeReadRequests).toEqual([]);
+  });
+
+  it.each([12, 13, 14])("handles a missing path component %s without guessing from filenames", async (handle) => {
+    const store = new FakeKindleObjectStore();
+    addKfxSidecar(store);
+    smallBook(store);
+    store.objects.delete(handle);
+    const snapshot = await device(store).inventory(trial);
+    expect(snapshot.objects[0]?.title).toBe("The Example");
+    expect(store.readRequests.map(r => r.handle)).toEqual([11]);
+  });
+
+  it("falls back for empty metadata but refuses partial or conflicting evidence", async () => {
+    const store = new FakeKindleObjectStore();
+    addKfxSidecar(store);
+    smallBook(store);
+    const title = [153, ionString("Other")] as const;
+    for (const fields of [[], [title], [title, title]]) {
+      const data = kfxContainer([kfxEntity(258, 1, ionObject(fields))]);
+      store.objects.set(14, { ...store.objects.get(14)!, compressedSize: data.length });
+      store.objectData.set(14, data);
+      const snapshot = await device(store).inventory(trial);
+      expect(snapshot.bookMetadata?.kfx?.usable).toBe(fields.length ? 0 : 1);
+    }
+    expect(store.readRequests.map(r => r.handle)).toEqual([14, 11, 14, 14]);
+  });
+
+  it("never guesses through ambiguous paths or failed folder listings", async () => {
+    const store = new FakeKindleObjectStore();
+    addKfxSidecar(store);
+    smallBook(store);
+    store.objects.set(15, { ...store.objects.get(14)!, handle: 15, filename: "METADATA.KFX" });
+    const first = await device(store).inventory(trial);
+    expect(first.bookMetadata?.kfx?.failures).toEqual({ "metadata.kfx ambiguous or wrong type": 1 });
+    store.childListFailures.set(12, new Error("private details"));
+    await device(store).inventory(trial);
+    store.objects.set(16, { ...store.objects.get(12)!, handle: 16 });
+    await device(store).inventory(trial);
+    expect(store.readRequests).toEqual([]);
+  });
+
+  it("rechecks the live object before reading and contains ordinary failures", async () => {
+    const store = new FakeKindleObjectStore();
+    smallBook(store);
+    const get = store.getObjectInfo.bind(store);
+    store.getObjectInfo = async (handle, options) => {
+      const info = await get(handle, options);
+      return handle === 11 && store.metadataRequests.filter(h => h === handle).length === 2
+        ? { ...info, filename: "Changed.kfx" } : info;
+    };
+    const snapshot = await device(store).inventory(trial);
+    expect(snapshot.bookMetadata?.kfx?.fallback?.failures).toEqual({ "book changed": 1 });
+    expect(store.readRequests).toEqual([]);
+  });
+
+  it("propagates abort and USB failure during fallback", async () => {
+    for (const code of ["USB_DEVICE_DISCONNECTED", "MTP_OPERATION_ABORTED"]) {
+      const store = new FakeKindleObjectStore();
+      smallBook(store);
+      store.readFailures.set(11, Object.assign(new Error("gone"), { code }));
+      await expect(device(store).inventory(trial)).rejects.toMatchObject({ code });
+    }
+  });
+
+  it("charges unsuccessful reads against the 48 MiB fallback ceiling and rejects oversized files", async () => {
+    const store = new FakeKindleObjectStore();
+    const limit = 8 * 1024 * 1024;
+    for (let h = 11; h <= 18; h++) {
+      store.objects.set(h, objectInfo(h, { filename: h + ".kfx", parentHandle: 10, compressedSize: h === 11 ? limit + 1 : limit }));
+    }
+    const snapshot = await device(store).inventory(trial);
+    expect(snapshot.bookMetadata?.kfx?.fallback).toMatchObject({ attempted: 6, limited: 2, overSize: 1, recovered: 0 });
+    expect(store.readRequests.map(r => r.handle)).toEqual([12, 13, 14, 15, 16, 17]);
+    expect(snapshot.bookMetadata?.budgetedByteCount).toBe(6 * limit);
+    await expect(device(store).inventory({ kfxSidecarMetadata: { bookFallback: true, maxBookBytes: NaN } }))
+      .rejects.toThrow(RangeError);
+  });
+
+  it("respects a tighter shared budget even after failed sidecar reads", async () => {
+    const store = new FakeKindleObjectStore();
+    const data = addKfxSidecar(store);
+    smallBook(store);
+    store.readFailures.set(14, new Error("read failed"));
+    const snapshot = await device(store).inventory({
+      kfxSidecarMetadata: { ...trial.kfxSidecarMetadata, maxTotalBytes: 2 * data.length - 1 },
+    });
+    expect(snapshot.bookMetadata?.kfx?.fallback).toMatchObject({ attempted: 0, limited: 1 });
+    expect(store.readRequests.map(r => r.handle)).toEqual([14]);
+  });
+
+  it("makes progress past 32 unreadable files and reuses only matching live browser entries", async () => {
+    const store = new FakeKindleObjectStore();
+    const cache = createKindleMetadataCache({ persistence: null });
+    const scan = (key = "a") => new KindleDevice(store, undefined, {
+      cache, identity: { key: key.repeat(64), stability: "installation" },
+    }).inventory(trial);
+    for (let h = 11; h < 81; h++) {
+      const bytes = smallBook(store, h, h + ".kfx");
+      if (h < 43) store.objectData.set(h, new Uint8Array(bytes.length));
+    }
+    expect((await scan()).bookMetadata?.kfx).toMatchObject({ usable: 0, fallback: { limited: 38 } });
+    expect(store.readRequests).toHaveLength(32);
+    expect((await scan()).bookMetadata?.kfx).toMatchObject({ usable: 32, fallback: { limited: 38 } });
+    expect((await scan()).bookMetadata?.kfx).toMatchObject({ usable: 38, fallback: { cached: 32, recovered: 6 } });
+    expect(store.readRequests.slice(0, 70).map(r => r.handle)).toEqual(Array.from({ length: 70 }, (_, i) => i + 11));
+    expect((await scan()).bookMetadata?.status).toBe("partial");
+    expect((await scan("b")).bookMetadata?.kfx?.fallback?.cached).toBe(0);
+  });
+
+  it("advances through a large readable collection without re-reading the first batch", async () => {
+    const store = new FakeKindleObjectStore();
+    const cache = createKindleMetadataCache({ persistence: null });
+    const scan = () => new KindleDevice(store, undefined, {
+      cache, identity: { key: "a".repeat(64), stability: "installation" },
+    }).inventory(trial);
+    for (let h = 11; h < 111; h++) smallBook(store, h, h + ".kfx");
+    for (const usable of [32, 64, 96, 100]) {
+      const inv = await scan();
+      expect(inv.bookMetadata?.kfx?.usable).toBe(usable);
+      expect(inv.bookMetadata?.status).toBe(usable === 100 ? "complete" : "partial");
+    }
+    expect((await scan()).bookMetadata).toMatchObject({
+      readByteCount: 0, browserCacheHitObjectCount: 100, parsedObjectCount: 0,
+    });
+    expect(store.readRequests).toHaveLength(100);
+    store.objects.delete(11);
+    store.objects.set(12, { ...store.objects.get(12)!, modificationDate: "20260901T120000Z" });
+    store.objects.set(13, { ...store.objects.get(13)!, objectFormat: 0x3004 });
+    store.objects.set(14, { ...store.objects.get(14)!, filename: "other.kfx" });
+    store.objects.set(15, { ...store.objects.get(15)!, modificationDate: "" });
+    store.objects.set(16, { ...store.objects.get(16)!, compressedSize: 1 });
+    const fresh = await scan();
+    expect(fresh.bookMetadata?.kfx).toMatchObject({ total: 99, usable: 98, fallback: { cached: 94 } });
+    expect(store.readRequests.slice(100).map(r => r.handle)).toEqual([12, 13, 14, 15, 16]);
+    expect(fresh.objects.some(object => object.handle === 11)).toBe(false);
   });
 });

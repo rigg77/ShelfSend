@@ -264,6 +264,8 @@ export function kindleInventoryToDeviceMetadataCacheEntries(
   for (const object of inventory.objects) {
     if (
       object.kind !== "file"
+      // KFX trials re-read sidecars. Book-file hints live only in the browser.
+      || /\.(?:kfx|azw8)$/iu.test(object.filename)
       || object.metadataAdjusted
       || object.modificationDate === undefined
       || (object.bookMetadataState !== "enriched" && object.bookMetadataState !== "empty")

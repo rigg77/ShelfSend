@@ -6,7 +6,9 @@ const ION_MAGIC = Uint8Array.of(0xe0, 0x01, 0x00, 0xea);
 const COMMON_HEADER_BYTES = 10;
 const CONTAINER_DESCRIPTOR_OFFSET = 18;
 const ENTITY_DESCRIPTOR_BYTES = 24;
-const SUPPORTED_BLOCK_VERSION = 1;
+// Calibre reads CONT and ENTY versions independently. Accept only layouts
+// covered by our fixtures, retaining all structural and size checks.
+const SUPPORTED_BLOCK_VERSIONS = new Set([1, 2]);
 
 const DEFAULT_MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_ENTITIES = 256;
@@ -48,13 +50,20 @@ export type KindleKfxMetadataErrorCode =
   | "KFX_METADATA_DECODED_TOTAL_LIMIT"
   | "KFX_METADATA_CONFLICT";
 
+export type KindleKfxFormatDetail =
+  | "short CONT header" | "missing CONT signature" | "invalid CONT length"
+  | "invalid descriptor table" | "invalid entity bounds"
+  | `unsupported CONT version ${number}` | `unsupported ENTY version ${number}`;
+
 export class KindleKfxMetadataError extends Error {
+  readonly detail?: KindleKfxFormatDetail;
   readonly code: KindleKfxMetadataErrorCode;
 
-  constructor(code: KindleKfxMetadataErrorCode, message: string) {
+  constructor(code: KindleKfxMetadataErrorCode, message: string, detail?: KindleKfxFormatDetail) {
     super(message);
     this.name = "KindleKfxMetadataError";
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -91,7 +100,7 @@ interface IonSymbol {
   readonly value: number;
 }
 
-type IonValue = boolean | number | string | IonSymbol | readonly IonValue[] | ReadonlyMap<number, IonValue>;
+type IonValue = null | boolean | number | string | IonSymbol | readonly IonValue[] | ReadonlyMap<number, IonValue>;
 
 interface EntityDescriptor {
   readonly id: number;
@@ -100,8 +109,15 @@ interface EntityDescriptor {
   readonly end: number;
 }
 
-function fail(code: KindleKfxMetadataErrorCode, message: string): never {
-  throw new KindleKfxMetadataError(code, message);
+function fail(code: KindleKfxMetadataErrorCode, message: string, detail?: KindleKfxFormatDetail): never {
+  throw new KindleKfxMetadataError(code, message, detail);
+}
+
+function checkBlockVersion(view: DataView, block: "CONT" | "ENTY"): void {
+  const version = view.getUint16(4, true);
+  if (!SUPPORTED_BLOCK_VERSIONS.has(version)) {
+    fail("KFX_METADATA_UNSUPPORTED_VERSION", `KFX ${block} version is not supported.`, `unsupported ${block} version ${version}`);
+  }
 }
 
 function boundedInteger(
@@ -148,7 +164,7 @@ function checkedEnd(
     || end < start
     || end > outerEnd
   ) {
-    fail(code, `Invalid ${label} bounds.`);
+    fail(code, `Invalid ${label} bounds.`, code === "KFX_METADATA_INVALID_CONTAINER" ? "invalid entity bounds" : undefined);
   }
   return end;
 }
@@ -167,22 +183,23 @@ function matches(bytes: Uint8Array, offset: number, expected: Uint8Array): boole
 function safeU64(view: DataView, offset: number): number {
   const value = view.getBigUint64(offset, true);
   if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-    fail("KFX_METADATA_INVALID_CONTAINER", "KFX entity bounds exceed the safe integer range.");
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX entity bounds exceed the safe integer range.", "invalid entity bounds");
   }
   return Number(value);
 }
 
 function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly EntityDescriptor[] {
-  if (bytes.byteLength < CONTAINER_DESCRIPTOR_OFFSET || ascii(bytes, 0, 4) !== CONT_MAGIC) {
-    fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata does not have a complete CONT header.");
+  if (bytes.byteLength < CONTAINER_DESCRIPTOR_OFFSET) {
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata is too short.", "short CONT header");
+  }
+  if (ascii(bytes, 0, 4) !== CONT_MAGIC) {
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata has no CONT signature.", "missing CONT signature");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint16(4, true) !== SUPPORTED_BLOCK_VERSION) {
-    fail("KFX_METADATA_UNSUPPORTED_VERSION", "KFX CONT version is not supported.");
-  }
+  checkBlockVersion(view, "CONT");
   const headerLength = view.getUint32(6, true);
   if (headerLength < CONTAINER_DESCRIPTOR_OFFSET + ION_MAGIC.byteLength || headerLength > bytes.byteLength) {
-    fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT header length is invalid.");
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT header length is invalid.", "invalid CONT length");
   }
 
   const descriptors: EntityDescriptor[] = [];
@@ -190,7 +207,7 @@ function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly Ent
   let offset = CONTAINER_DESCRIPTOR_OFFSET;
   while (!matches(bytes, offset, ION_MAGIC)) {
     if (offset + ENTITY_DESCRIPTOR_BYTES > headerLength) {
-      fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT descriptor table has no bounded terminator.");
+      fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT descriptor table has no bounded terminator.", "invalid descriptor table");
     }
     if (descriptors.length >= limits.maxEntities) {
       fail("KFX_METADATA_ENTITY_LIMIT", "KFX metadata has too many entities.");
@@ -213,7 +230,7 @@ function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly Ent
     offset += ENTITY_DESCRIPTOR_BYTES;
   }
   if (offset + ION_MAGIC.byteLength > headerLength) {
-    fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT descriptor terminator is outside its header.");
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT descriptor terminator is outside its header.", "invalid descriptor table");
   }
 
   const ordered = [...descriptors].sort((left, right) => left.start - right.start || left.end - right.end);
@@ -301,15 +318,21 @@ class PackedIonReader {
     const command = this.byte();
     const type = command >>> 4;
     const shortLength = command & 0x0f;
+    // The boolean value is in the low nibble. It has no payload bytes.
+    if (type === 1) {
+      if (shortLength > 1) fail("KFX_METADATA_INVALID_ION", "Invalid PackedIon boolean.");
+      return shortLength === 1;
+    }
     if (shortLength === 0x0f) fail("KFX_METADATA_INVALID_ION", "PackedIon uses a reserved length marker.");
     const length = shortLength === 0x0e ? this.varUInt() : shortLength;
     const end = checkedEnd(this.#offset, length, this.#end, "KFX_METADATA_INVALID_ION", "PackedIon value");
 
-    if (type === 1) {
-      if (length !== 0 && length !== 1) fail("KFX_METADATA_INVALID_ION", "PackedIon boolean length is invalid.");
-      const value = length === 1;
+    // Non-text scalar values (negative numbers, floats, decimals, timestamps
+    // and byte strings) do not contribute matching evidence. The enclosing
+    // reader has already checked their full extent. Never allocate a payload.
+    if ((type >= 3 && type <= 6) || type === 9 || type === 10) {
       this.#offset = end;
-      return value;
+      return null;
     }
     if (type === 2) {
       const value = this.unsigned(length);
@@ -372,9 +395,7 @@ function parseEntity(bytes: Uint8Array, descriptor: EntityDescriptor, budget: De
     fail("KFX_METADATA_INVALID_ENTITY", "KFX entity does not have an ENTY header.");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset + descriptor.start, descriptor.end - descriptor.start);
-  if (view.getUint16(4, true) !== SUPPORTED_BLOCK_VERSION) {
-    fail("KFX_METADATA_UNSUPPORTED_VERSION", "KFX ENTY version is not supported.");
-  }
+  checkBlockVersion(view, "ENTY");
   const headerLength = view.getUint32(6, true);
   if (headerLength < COMMON_HEADER_BYTES || headerLength > descriptor.end - descriptor.start) {
     fail("KFX_METADATA_INVALID_ENTITY", "KFX ENTY header length is invalid.");
@@ -412,6 +433,14 @@ function strings(value: IonValue | undefined): readonly string[] {
   return output;
 }
 
+// Normalize unambiguous sort-form names before comparing the two sets of
+// author fields. Preserve suffixes and compound names with multiple commas.
+function displayAuthor(author: string): string {
+  const parts = /^([^,]+),\s+([^,]+)$/u.exec(author);
+  if (!parts || /^(?:jr|sr|ii|iii|iv|v)\.?$/iu.test(parts[2]!)) return author;
+  return `${parts[2]} ${parts[1]!.trim()}`;
+}
+
 function oneDistinct(values: readonly string[], label: string): string | undefined {
   const distinct = new Map(values.map((value) => [value.toLocaleLowerCase("en-US"), value]));
   if (distinct.size > 1) fail("KFX_METADATA_CONFLICT", `KFX metadata has conflicting ${label}.`);
@@ -439,8 +468,8 @@ function nestedMetadata(root: ReadonlyMap<number, IonValue>): readonly ReadonlyM
 }
 
 /**
- * Parses the matching-relevant subset of a bounded `metadata.kfx` sidecar.
- * This is intentionally not a general KFX reader and never accepts book bytes.
+ * Reads only the metadata entities of a bounded, plain CONT container.
+ * All other entity payloads, including book text and images, are ignored.
  */
 export function parseKindleKfxMetadata(
   bytes: Uint8Array,
@@ -466,7 +495,7 @@ export function parseKindleKfxMetadata(
     if (!root) fail("KFX_METADATA_INVALID_ION", "KFX metadata entity is not an object.");
     if (descriptor.type === P_METADATA_ENTITY) {
       titles.push(...strings(root.get(P_TITLE)));
-      for (const author of strings(root.get(P_AUTHOR))) addUnique(authors, author, limits.maxAuthors, "authors");
+      for (const author of strings(root.get(P_AUTHOR))) addUnique(authors, displayAuthor(author), limits.maxAuthors, "authors");
       languages.push(...strings(root.get(P_LANGUAGE)));
       continue;
     }
@@ -476,7 +505,7 @@ export function parseKindleKfxMetadata(
       const values = strings(item.get(P_METADATA_VALUE));
       if (key === "title") titles.push(...values);
       else if (key === "author" || key === "authors") {
-        for (const author of values) addUnique(authors, author, limits.maxAuthors, "authors");
+        for (const author of values) addUnique(authors, displayAuthor(author), limits.maxAuthors, "authors");
       } else if (key === "language" || key === "languages") languages.push(...values);
       else if (key === "asin") asins.push(...values);
       else if (key === "content_id") contentIds.push(...values);

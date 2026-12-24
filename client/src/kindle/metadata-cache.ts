@@ -38,6 +38,8 @@ export const KINDLE_METADATA_CACHE_RECORD_VERSION = CACHE_RECORD_VERSION;
 export interface KindleMetadataCacheEvidence {
   readonly identity: PseudonymousKindleIdentity;
   readonly storageId: number;
+  /** Separate parsed book-file results from sidecars and ordinary PalmDB reads. */
+  readonly kfxObjectFormat?: number;
   readonly relativePath: string;
   /** Required literal guard: sanitized or truncated paths are never cache keys. */
   readonly metadataAdjusted: false;
@@ -200,6 +202,8 @@ function validEvidence(evidence: unknown): evidence is KindleMetadataCacheEviden
     && Number.isSafeInteger(candidate.size)
     && (candidate.size ?? -1) >= 0
     && (candidate.size ?? UINT32_MAX + 1) <= UINT32_MAX
+    && (candidate.kfxObjectFormat === undefined || (Number.isInteger(candidate.kfxObjectFormat)
+      && candidate.kfxObjectFormat > 0 && candidate.kfxObjectFormat <= 0xffff))
     && candidate.metadataAdjusted === false
     && validRelativePath(candidate.relativePath)
     && validModificationDate(candidate.modificationDate);
@@ -525,7 +529,9 @@ class BrowserKindleMetadataCache implements KindleMetadataCache {
   async #describeEvidence(evidence: KindleMetadataCacheEvidence): Promise<EvidenceDescriptor | undefined> {
     if (!validEvidence(evidence) || !this.#subtleCrypto) return undefined;
     const material = new TextEncoder().encode([
-      CACHE_KEY_DOMAIN,
+      evidence.kfxObjectFormat === undefined
+        ? CACHE_KEY_DOMAIN
+        : `${CACHE_KEY_DOMAIN}:kfx-book-v1:${evidence.kfxObjectFormat}`,
       evidence.identity.key,
       evidence.storageId.toString(10),
       evidence.relativePath,

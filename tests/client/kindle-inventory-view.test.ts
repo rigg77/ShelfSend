@@ -115,11 +115,14 @@ describe("standalone Kindle inventory navigation", () => {
         kfx: {
           total: 4, usable: 1, missing: 1, failed: 1, limited: 1, insufficient: 0, otherUnknown: 1,
           failures: { KFX_METADATA_UNSUPPORTED_VERSION: 1 },
+          fallback: { attempted: 1, recovered: 0, cached: 1, limited: 1, overSize: 1, failures: { "missing CONT signature": 1 } },
         },
       },
     });
     const panel = await openInventory(root);
     expect(panel.textContent).toContain("1 of 4 KFX files supplied usable metadata");
+    expect(panel.textContent).toContain("Book file fallback recovered 0 of 1 tried, 1 reused after live checks");
+    expect(panel.textContent).toContain("1 × missing cont signature");
     expect(panel.textContent).toContain("1 unreadable (1 × unsupported version)");
     expect(panel.textContent).toContain("Other unidentified book files · 1");
     expect(panel.textContent).toContain("Unmatched books stay blocked");

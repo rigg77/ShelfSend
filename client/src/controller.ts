@@ -258,7 +258,7 @@ const DEFAULT_OPEN_DEVICE_TIMEOUT_MS = 120_000;
 const DEFAULT_SELF_TEST_OPERATION_TIMEOUT_MS = 120_000;
 // Physical trial on routine scans only. Recovery and exact replacement checks
 // must keep their separate inventory policies.
-const KFX_SIDECAR_TRIAL = Object.freeze({ kfxOnly: true });
+const KFX_SIDECAR_TRIAL = Object.freeze({ kfxOnly: true, bookFallback: true });
 const DEFAULT_CONNECT_INVENTORY_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_POST_UPLOAD_INVENTORY_TIMEOUT_MS = 2 * 60_000;
 const DEFAULT_REMOVE_OPERATION_TIMEOUT_MS = 5 * 60_000;

@@ -5,10 +5,13 @@ import type {
   KindleOperationOptions,
   KindleStoredObjectInfo,
 } from "./contracts";
-import { filenamesEqual } from "./filenames";
+import { hasSufficientKindleObjectDistinguishability } from "./matching";
+import type { KindleMetadataCache, KindleMetadataCacheEvidence, KindleMetadataCacheEntry } from "./metadata-cache";
+import { filenameKey, filenamesEqual } from "./filenames";
 import type { KindleInventoryObject } from "./inventory";
 import {
   KindleKfxMetadataError,
+  type KindleKfxFormatDetail,
   type KindleKfxMetadataErrorCode,
   parseKindleKfxMetadata,
   type KindleKfxMetadataParserOptions,
@@ -16,6 +19,9 @@ import {
 
 const UINT32_MAX = 0xffff_ffff;
 const OBJECT_FORMAT_ASSOCIATION = 0x3001;
+const MAX_FALLBACK_BOOKS = 32;
+const MAX_FALLBACK_BOOK_BYTES = 8 * 1024 * 1024;
+const MAX_FALLBACK_TOTAL_BYTES = 48 * 1024 * 1024;
 const DEFAULT_MAX_BOOKS = 2_000;
 const DEFAULT_MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
@@ -29,6 +35,9 @@ const HARD_MAX_CHILD_OBJECTS = 256;
 export interface KindleKfxSidecarMetadataOptions extends KindleKfxMetadataParserOptions {
   /** Keep AZW8 outside the KFX physical trial, including on mixed devices. */
   readonly kfxOnly?: boolean;
+  /** Browser trial only. The low-level sidecar reader stays opt-in. */
+  readonly bookFallback?: boolean;
+  readonly maxBookBytes?: number;
   readonly maxBooks?: number;
   readonly maxSidecarBytes?: number;
   readonly maxTotalBytes?: number;
@@ -42,9 +51,21 @@ export type KindleKfxSidecarSkipReason =
 
 // Fixed labels only. USB errors can contain file paths or private identifiers.
 export type KindleKfxFailure =
-  | "folder listing" | "assets folder missing or ambiguous"
-  | "assets listing" | "metadata.kfx missing or ambiguous"
-  | "metadata read" | "metadata parse" | KindleKfxMetadataErrorCode;
+  | "folder listing" | "assets folder ambiguous or wrong type"
+  | "assets listing" | "metadata.kfx missing" | "metadata.kfx ambiguous or wrong type"
+  | "assets folder missing" | "metadata read" | "metadata parse"
+  | KindleKfxFormatDetail | KindleKfxMetadataErrorCode;
+
+type BookReadFailure = KindleKfxFailure | "book read" | "book changed" | "not enough metadata";
+
+export interface KindleKfxFallbackSummary {
+  readonly attempted: number;
+  readonly recovered: number;
+  readonly cached: number;
+  readonly overSize: number;
+  readonly limited: number;
+  readonly failures: Readonly<Partial<Record<BookReadFailure, number>>>;
+}
 
 export type KindleKfxSidecarMetadataOutcome =
   | {
@@ -63,6 +84,10 @@ export type KindleKfxSidecarMetadataOutcome =
   };
 
 export interface KindleKfxSidecarMetadataResult {
+  readonly fallback?: KindleKfxFallbackSummary;
+  readonly attemptedObjects: number;
+  readonly readBytes: number;
+  readonly budgetedBytes: number;
   readonly byBookHandle: ReadonlyMap<number, KindleKfxSidecarMetadataOutcome>;
 }
 
@@ -233,36 +258,82 @@ function exactlyOneNamed(
   filename: string,
   association: boolean,
 ): KindleStoredObjectInfo | undefined {
-  const matches = objects.filter((object) => (
-    filenamesEqual(object.filename, filename)
-    && (object.objectFormat === OBJECT_FORMAT_ASSOCIATION) === association
-    && object.associationType === (association ? 1 : 0)
-  ));
-  return matches.length === 1 ? matches[0] : undefined;
+  const matches = objects.filter((object) => filenamesEqual(object.filename, filename));
+  const child = matches.length === 1 ? matches[0] : undefined;
+  return child && (child.objectFormat === OBJECT_FORMAT_ASSOCIATION) === association
+    && child.associationType === (association ? 1 : 0) ? child : undefined;
 }
 
-/**
- * Resolves only `<book stem>.sdr/assets/metadata.kfx` through freshly listed
- * parent handles. It is intentionally separate from normal hierarchy walking,
- * which continues to prune every `.sdr` directory.
- */
+interface BookCache {
+  readonly cache: KindleMetadataCache;
+  evidence(book: KindleInventoryObject): KindleMetadataCacheEvidence | undefined;
+}
+
+// Index siblings once per scan. Wrong-type and duplicate entries still count
+// as competing claims. A missing directory is distinct from an ambiguous one.
+function indexSiblings(objects: readonly KindleInventoryObject[], extensions: ReadonlySet<string>) {
+  const groups = new Map<string, { books: number; siblings: KindleInventoryObject[] }>();
+  const key = (item: KindleInventoryObject, name: string) =>
+    `${item.storageId}/${item.parentHandle}/${filenameKey(name)}`;
+  for (const item of objects) {
+    const name = exactKindleSidecarName(item.filename, extensions);
+    if (!name && !/\.sdr$/iu.test(item.filename)) continue;
+    const id = key(item, name ?? item.filename);
+    const group = groups.get(id) ?? { books: 0, siblings: [] };
+    if (name) group.books += 1;
+    else group.siblings.push(item);
+    groups.set(id, group);
+  }
+  return (book: KindleInventoryObject) => {
+    if (book.kind !== "file" || book.metadataAdjusted) return undefined;
+    const name = exactKindleSidecarName(book.filename, extensions);
+    const group = name && groups.get(key(book, name));
+    if (!group || group.books !== 1 || group.siblings.length > 1) return undefined;
+    const folder = group.siblings[0];
+    if (!folder) return null; // unambiguous book with no sibling
+    return folder.kind === "folder" && !folder.metadataAdjusted && folder.associationType === 1
+      ? folder : undefined;
+  };
+}
+
+function usable(book: KindleInventoryObject, metadata: KindleBookMetadata): boolean {
+  return hasSufficientKindleObjectDistinguishability({
+    ...metadata, filename: book.filename, handle: book.handle, size: book.size,
+  });
+}
+
+/** Check exact sidecars before any opt-in KFX book reads. */
 export async function readKindleKfxSidecarMetadata(
   store: KindleObjectStore,
   objects: readonly KindleInventoryObject[],
   options: KindleKfxSidecarMetadataOptions,
   operationOptions: KindleOperationOptions = {},
+  browser?: BookCache,
 ): Promise<KindleKfxSidecarMetadataResult> {
   const limits = resolveLimits(options);
   const byBookHandle = new Map<number, KindleKfxSidecarMetadataOutcome>();
   const supportedBookExtensions = new Set(["kfx", "azw8"]);
+  const siblingFor = indexSiblings(objects, supportedBookExtensions);
+  const maxBookBytes = Math.min(MAX_FALLBACK_BOOK_BYTES,
+    boundedInteger(options.maxBookBytes, MAX_FALLBACK_BOOK_BYTES, 1, Number.MAX_SAFE_INTEGER, "maxBookBytes"),
+    boundedInteger(options.maxInputBytes, MAX_FALLBACK_BOOK_BYTES, 1, Number.MAX_SAFE_INTEGER, "maxInputBytes"));
   let attemptedBooks = 0;
   let budgetedBytes = 0;
+  let readBytes = 0;
+  const attemptedObjects = new Set<number>();
+  const candidates: KindleInventoryObject[] = [];
 
   for (const book of objects) {
     if (options.kfxOnly && !/\.kfx$/iu.test(book.filename)) continue;
     // Still check every supported extension for conflicting claims on the same sibling.
-    const sidecar = findExactKindleSiblingSidecar(objects, book, supportedBookExtensions);
-    if (sidecar === undefined) continue;
+    const sidecar = siblingFor(book);
+    const canTryBook = options.bookFallback && book.kind === "file" && !book.metadataAdjusted
+      && book.protectionStatus === 0 && !book.managedToken && /\.kfx$/iu.test(book.filename) && book.associationType === 0
+      && exactLeaf(book.filename) && !filenamesEqual(book.filename, "metadata.kfx");
+    if (!sidecar) {
+      if (sidecar === null && canTryBook) candidates.push(book);
+      continue;
+    }
     operationOptions.signal?.throwIfAborted();
     if (attemptedBooks >= limits.maxBooks) {
       byBookHandle.set(book.handle, Object.freeze({ state: "skipped", reason: "book-limit" }));
@@ -279,7 +350,8 @@ export async function readKindleKfxSidecarMetadata(
         limits.maxChildObjects,
         operationOptions,
       );
-      stage = "assets folder missing or ambiguous";
+      stage = sidecarChildren.some(child => filenamesEqual(child.filename, "assets"))
+        ? "assets folder ambiguous or wrong type" : "assets folder missing";
       const assets = exactlyOneNamed(sidecarChildren, "assets", true);
       if (assets === undefined) throw new Error("Exact KFX assets folder is absent or ambiguous.");
       stage = "assets listing";
@@ -290,7 +362,8 @@ export async function readKindleKfxSidecarMetadata(
         limits.maxChildObjects,
         operationOptions,
       );
-      stage = "metadata.kfx missing or ambiguous";
+      stage = assetChildren.some(child => filenamesEqual(child.filename, "metadata.kfx"))
+        ? "metadata.kfx ambiguous or wrong type" : "metadata.kfx missing";
       const metadata = exactlyOneNamed(assetChildren, "metadata.kfx", false);
       if (metadata === undefined) throw new Error("Exact KFX metadata sidecar is absent or ambiguous.");
       if (metadata.compressedSize < 1 || metadata.compressedSize > limits.maxSidecarBytes) {
@@ -302,6 +375,7 @@ export async function readKindleKfxSidecarMetadata(
         continue;
       }
       budgetedBytes += metadata.compressedSize;
+      attemptedObjects.add(book.handle);
       stage = "metadata read";
       const bytes = await store.readObject(metadata.handle, {
         ...operationOptions,
@@ -310,8 +384,10 @@ export async function readKindleKfxSidecarMetadata(
       if (bytes.byteLength !== metadata.compressedSize) {
         throw new Error("KFX metadata sidecar size changed during its bounded read.");
       }
+      readBytes += bytes.byteLength;
       stage = "metadata parse";
       const parsed = parseKindleKfxMetadata(bytes, limits.parser);
+      if (canTryBook && !parsed.title && !parsed.authors.length && !parsed.identifiers.length) candidates.push(book);
       byBookHandle.set(book.handle, Object.freeze({
         state: "enriched",
         metadata: parsed,
@@ -321,10 +397,135 @@ export async function readKindleKfxSidecarMetadata(
     } catch (error) {
       if (isAbort(error, operationOptions.signal)) throw error;
       if (isFatalTransportFailure(error)) throw error;
-      const reason = error instanceof KindleKfxMetadataError ? error.code : stage;
+      const reason = error instanceof KindleKfxMetadataError ? error.detail ?? error.code : stage;
       byBookHandle.set(book.handle, Object.freeze({ state: "failed", reason }));
+      if (canTryBook && (reason === "assets folder missing" || reason === "metadata.kfx missing"
+        || reason === "metadata read" || (error instanceof KindleKfxMetadataError
+          && error.code !== "KFX_METADATA_CONFLICT" && !error.code.endsWith("_LIMIT")))) {
+        candidates.push(book);
+      }
     }
   }
 
-  return Object.freeze({ byBookHandle });
+  // Finish cheaper sidecars first. A fallback can only supply evidence for
+  // its own live object. Never merge a partial or contradictory pair.
+  const failures: Partial<Record<BookReadFailure, number>> = {};
+  let attempted = 0;
+  let recovered = 0;
+  let limited = 0;
+  let fallbackBytes = 0;
+  let cached = 0;
+  let overSize = 0;
+  const eligible: KindleInventoryObject[] = [];
+  const evidence = new Map<number, KindleMetadataCacheEvidence>();
+  for (const book of candidates) {
+    if (book.size < 1 || book.size > maxBookBytes) {
+      overSize += 1;
+      limited += 1;
+      continue;
+    }
+    if (!byBookHandle.has(book.handle) && attemptedBooks >= limits.maxBooks) {
+      limited += 1;
+      continue;
+    }
+    if (!byBookHandle.has(book.handle)) attemptedBooks += 1;
+    eligible.push(book);
+    // A custom parser policy must be checked against the bytes again.
+    const live = Object.keys(limits.parser).length === 1 ? browser?.evidence(book) : undefined;
+    if (live) evidence.set(book.handle, { ...live, kfxObjectFormat: book.objectFormat });
+  }
+  // Only reuse metadata for a freshly enumerated, unambiguous fallback
+  // candidate. An empty result only moves a retry behind untried files.
+  const retries = new Map<number, number>();
+  const reused = new Set<number>();
+  if (browser && evidence.size) {
+    try {
+      const handles = [...evidence.keys()];
+      const hits = await browser.cache.lookupMany([...evidence.values()]);
+      operationOptions.signal?.throwIfAborted();
+      const byHandle = new Map(eligible.map(book => [book.handle, book]));
+      for (const [i, handle] of handles.entries()) {
+        const hit = hits[i];
+        if (!hit || hit.authoritative !== false) continue;
+        if (!usable(byHandle.get(handle)!, hit.metadata)) {
+          retries.set(handle, hit.storedAt);
+          continue;
+        }
+        reused.add(handle);
+        byBookHandle.set(handle, Object.freeze({
+          state: "enriched", metadata: hit.metadata, readBytes: 0, budgetedBytes: 0,
+        }));
+        cached += 1;
+      }
+    } catch (error) {
+      if (isAbort(error, operationOptions.signal)) throw error;
+      // Browser cache availability is optional.
+    }
+  }
+  const updates: KindleMetadataCacheEntry[] = [];
+  eligible.sort((a, b) => (retries.get(a.handle) ?? -1) - (retries.get(b.handle) ?? -1));
+  for (const book of eligible) {
+    operationOptions.signal?.throwIfAborted();
+    if (reused.has(book.handle)) continue;
+    if (attempted >= MAX_FALLBACK_BOOKS || book.size > MAX_FALLBACK_TOTAL_BYTES - fallbackBytes
+      || book.size > limits.maxTotalBytes - budgetedBytes) {
+      limited += 1;
+      continue;
+    }
+    attempted += 1;
+    const liveEvidence = evidence.get(book.handle);
+    let stage: BookReadFailure = "book changed";
+    try {
+      const live = await store.getObjectInfo(book.handle, operationOptions);
+      if (!exactChildInfo(live, book.handle, book.storageId, book.parentHandle)
+        || live.filename !== book.filename || live.objectFormat !== book.objectFormat
+        || live.associationType !== 0 || live.compressedSize !== book.size
+        || live.protectionStatus !== book.protectionStatus
+        || (book.modificationDate !== undefined && live.modificationDate !== book.modificationDate)) {
+        throw new Error("KFX object changed after enumeration.");
+      }
+      operationOptions.signal?.throwIfAborted();
+      stage = "book read";
+      attemptedObjects.add(book.handle);
+      fallbackBytes += book.size;
+      budgetedBytes += book.size;
+      const bytes = await store.readObject(book.handle, { ...operationOptions, maxBytes: book.size });
+      operationOptions.signal?.throwIfAborted();
+      if (bytes.byteLength !== book.size) throw new Error("Incomplete KFX read.");
+      readBytes += bytes.byteLength;
+      stage = "metadata parse";
+      const metadata = parseKindleKfxMetadata(bytes, { ...limits.parser, maxInputBytes: maxBookBytes });
+      if (!usable(book, metadata)) {
+        stage = "not enough metadata";
+        throw new Error("Insufficient embedded KFX metadata.");
+      }
+      byBookHandle.set(book.handle, Object.freeze({
+        state: "enriched", metadata, readBytes: bytes.byteLength, budgetedBytes: book.size,
+      }));
+      if (liveEvidence) updates.push({ evidence: liveEvidence, metadata });
+      recovered += 1;
+    } catch (error) {
+      if (isAbort(error, operationOptions.signal) || isFatalTransportFailure(error)) throw error;
+      const reason = error instanceof KindleKfxMetadataError ? error.detail ?? error.code : stage;
+      failures[reason] = (failures[reason] ?? 0) + 1;
+      if (liveEvidence && stage !== "book changed") {
+        updates.push({ evidence: liveEvidence, metadata: { authors: [], identifiers: [] } });
+      }
+    }
+  }
+  operationOptions.signal?.throwIfAborted();
+  if (browser && updates.length) {
+    try {
+      await browser.cache.rememberMany(updates);
+    } catch (error) {
+      if (isAbort(error, operationOptions.signal)) throw error;
+    }
+    operationOptions.signal?.throwIfAborted();
+  }
+  return Object.freeze({
+    byBookHandle, attemptedObjects: attemptedObjects.size, readBytes, budgetedBytes,
+    ...(options.bookFallback ? {
+      fallback: Object.freeze({ attempted, recovered, cached, limited, overSize, failures: Object.freeze(failures) }),
+    } : {}),
+  });
 }

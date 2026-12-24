@@ -8,6 +8,7 @@ import {
   ionList,
   ionObject,
   ionString,
+  ionTyped,
   kfxContainer,
   kfxEntity,
   matchingKfxMetadataFixture,
@@ -34,9 +35,35 @@ describe("bounded KFX metadata parser", () => {
     });
   });
 
+  it.each([[1, 2], [2, 1], [2, 2]])("reads CONT v%i and ENTY v%i independently", (container, entity) => {
+    const bytes = kfxContainer([kfxEntity(258, 1, ionTyped(ionObject([
+      [99, Uint8Array.of(0x11)],
+      [98, Uint8Array.of(0xa3, 1, 2, 3)],
+      [153, ionString("Example Title")],
+      [97, Uint8Array.of(0x10)],
+      [222, ionString("Author, Sample")],
+    ])))]);
+    bytes[4] = container!;
+    const offset = new DataView(bytes.buffer).getUint32(6, true);
+    bytes[offset + 4] = entity!;
+    expect(parseKindleKfxMetadata(bytes)).toMatchObject({ title: "Example Title", authors: ["Sample Author"] });
+    bytes[offset + 4] = 3;
+    expectCode(() => parseKindleKfxMetadata(bytes), "KFX_METADATA_UNSUPPORTED_VERSION");
+    bytes[offset + 4] = entity!;
+    new DataView(bytes.buffer).setUint32(6, bytes.length + 1, true);
+    expectCode(() => parseKindleKfxMetadata(bytes), "KFX_METADATA_INVALID_CONTAINER");
+  });
+
+  it("rejects malformed boolean and truncated ancillary values", () => {
+    for (const value of [Uint8Array.of(0x12), Uint8Array.of(0xa4, 1)]) {
+      const bytes = kfxContainer([kfxEntity(258, 1, ionObject([[99, value]]))]);
+      expectCode(() => parseKindleKfxMetadata(bytes), "KFX_METADATA_INVALID_ION");
+    }
+  });
+
   it("rejects unsupported block versions and invalid entity bounds", () => {
     const version = matchingKfxMetadataFixture();
-    version[4] = 2;
+    version[4] = 3;
     expectCode(() => parseKindleKfxMetadata(version), "KFX_METADATA_UNSUPPORTED_VERSION");
 
     const bounds = matchingKfxMetadataFixture();

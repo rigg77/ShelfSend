@@ -11,7 +11,7 @@ Automated fixtures verify software bounds, operation ordering, and rejection of 
 | Exact-byte self-test | Runs on every clean connection before normal inventory and write readiness; policy remains `always` | Expanded physical connection, transfer, recovery, and reconnect acceptance |
 | Managed EPUB update | Available only for one freshly revalidated stale ShelfSend-managed presentation; upload, verify, and durably record before exact old-copy deletion | Physical success and interruption matrix |
 | `GetPartialObject` (`0x101b`) | Development diagnostic only; production metadata uses bounded full-object reads | Advertised support, correct bounded responses, transport faults, and measured benefit |
-| KFX/AZW8 metadata sidecar | This physical trial opts into KFX only during routine inventory. AZW8 stays disabled | Exact physical layout, parser fields, and reconciliation |
+| KFX metadata trial | Routine inventory checks sidecars, then eligible small KFX files. AZW8 stays disabled | Exact physical layout, parser fields, and reconciliation |
 | Semantic reading status | `readingSidecars: false` and independent browser presentation gate disabled | Trustworthy percentage semantics and an independently proven explicit Read/Unread field |
 | Recorded reading data | Separate read-only `recordedReadingData: true` observations shown for a confirmed copy in book details | Integrated physical drawer/deployment acceptance; observations never establish completion |
 
@@ -37,14 +37,23 @@ Before integrating partial reads into production, capture physical advertised op
 
 ## KFX/AZW8 metadata sidecars
 
-Normal hierarchy traversal prunes `.sdr` descendants. The reader permits only the exact unique sibling `<book stem>.sdr/assets/metadata.kfx`, with fresh live parent checks. Defaults bound inspection to 2,000 books, 32 direct children per folder, 4 MiB per sidecar, and 128 MiB total. Its CONT/ENTY/PackedIon parser keeps only bounded title, author, identifier, and language fields. It never downloads the main KFX/AZW8 book as a fallback.
+The [Calibre MTP driver](https://github.com/kovidgoyal/calibre/blob/master/src/calibre/devices/mtp/driver.py#L340-L430) and [KFX reader](https://github.com/kovidgoyal/calibre/blob/master/src/calibre/ebooks/metadata/kfx.py) are format and workflow references. ShelfSend implements this trial in the browser. Calibre is not required. There is no server upload of device books, cache or USB identifiers.
 
-The browser requests `kfxSidecarMetadata: { kfxOnly: true }` after a successful self-test and on regular refreshes after sending or removing a book. The inventory API still defaults to off. Recovery and exact replacement checks keep their existing policies. An AZW8 and a KFX with the same stem still conflict.
+Routine scans pass `kfxSidecarMetadata: { kfxOnly: true, bookFallback: true }` after the USB self-test. The inventory API defaults to off. Recovery and exact replacement checks retain their own policies. AZW8 and partial-object reads remain disabled.
+
+1. **Check metadata first.** Index sibling names once per live inventory. Inspect only the unique matching `<book stem>.sdr/assets/metadata.kfx` through fresh parent listings. Ordinary traversal still skips the rest of each `.sdr` tree. Maximums are 2,000 books, 32 direct children per folder, 4 MiB per sidecar and 128 MiB across both KFX passes. Read attempts consume their declared byte budget even when they fail.
+2. **Try small books locally.** After the sidecar pass, a missing or unusable metadata file can qualify an unmanaged, unprotected KFX book for an exact, bounded full read. Recheck its live object info first. Allow at most 8 MiB per book, 32 attempts and 48 MiB per scan within the shared limits. Ambiguous names, conflicting fields, incomplete hierarchy, a competing AZW8, directory listing errors and parser limits never authorize this fallback. USB loss and cancellation stop the scan.
+3. **Extract only matching fields.** The parser accepts plain CONT and ENTY layouts 1 and 2 independently. It inspects only the metadata entities for title, authors, identifiers and language. Bounds, conflicts and unsupported layouts remain diagnostic failures. No protected content is decrypted.
+4. **Make progress on repeat scans.** Sidecars are read afresh. The existing browser cache can reuse a book-file result after a fresh enumeration with the same pseudonymous device, storage, exact unique path, object format, size and valid modification time. Missing evidence disables reuse. Only parsed fields or an empty retry marker enter that cache. Try previously unseen files before retrying failures. A marker cannot establish a match or absence. ShelfSend leaves Calibre's `metadata.calibre` alone and excludes KFX from its own portable device cache.
+
+### Large-library limits
+
+The 32-book limit applies only to main-file attempts. Sidecar reads and revalidated browser hits consume no such slots. A scan budget can therefore postpone some files until the next scan in the same browser. Files outside the size limit require readable sidecars. A missing timestamp, cleared cache, different device identity or unavailable browser storage can prevent progress between scans. A collection beyond the shared inventory limits can still remain incomplete. Cache reuse never grants permission to send, replace or remove a book.
 
 ### Checking the KFX trial on a Kindle
 
 1. Connect an unlocked Kindle in the browser. Let the normal self-test and inventory finish. No transfer is needed.
-2. Open **On Device**. The **KFX trial** line counts unmanaged KFX files with usable evidence and breaks down missing or ambiguous folders, failed reads, limits and insufficient metadata. Failed reads include counts by stage or parser error. No filenames or device identifiers appear in the summary. The comparison also counts other unidentified book files. These numbers are for diagnosis only.
+2. Open **On Device**. The **KFX trial** line counts unmanaged KFX files with usable evidence and breaks down missing or ambiguous folders, failed reads, limits and insufficient metadata. The book-file line separates new recoveries, revalidated cache hits, per-file size exclusions and the remaining scan budget. A failed sidecar and book read can describe the same book. No filenames or device identifiers appear in the summary. The comparison also counts other unidentified book files. These numbers are for diagnosis only.
 3. Compare a known KFX title and author with the Kindle. Check that existing known copies still match. One unidentified book can keep unrelated library entries at **Kindle presence unknown**. Never treat a partial comparison as proof of absence.
 4. Disconnect in ShelfSend, reconnect and repeat. Record counts and any differences without sharing the device's files or identifiers.
 
@@ -52,7 +61,7 @@ The document list omits files ending in `.settings` when the name is unmodified.
 
 A missing folder indicates no unique matching `.sdr` directory. A folder listing error means its children could not be verified. If the directory matched, check the `assets` directory and `metadata.kfx` file results separately. A metadata read error precedes parsing. An unsupported version or invalid container result comes from the parser after a successful read. A failed metadata lookup does not establish that the ebook itself is damaged.
 
-Acceptance needs a real unmanaged KFX/AZW8 sample, verified live layout/container versions, a legally usable sanitized fixture, independently confirmed parsed fields, unchanged sidecar bytes, and diagnostics proving that only the expected sidecar was read. Repeat reconciliation after reconnect. Missing, ambiguous, conflicting, malformed, or unsupported-version evidence must remain unknown. Accept each physical format separately before enabling it outside the trial.
+Acceptance needs a real unmanaged KFX/AZW8 sample, verified live layout/container versions, a legally usable sanitized fixture, independently confirmed parsed fields, unchanged sidecar bytes, and diagnostics confirming that only eligible files were read within the limits. Confirm repeat scans reuse eligible book-file results, including after reconnect. Repeat reconciliation after reconnect. Missing, ambiguous, conflicting, malformed, or unsupported-version evidence must remain unknown. Accept each physical format separately before enabling it outside the trial.
 
 ## Reading data and semantic status
 

@@ -30,6 +30,7 @@ import { isFatalTransportFailure } from "../error-diagnostics";
 import {
   readKindleKfxSidecarMetadata,
   type KindleKfxFailure,
+  type KindleKfxFallbackSummary,
   type KindleKfxSidecarMetadataOptions,
   type KindleKfxSidecarMetadataResult,
 } from "./kfx-sidecar";
@@ -148,6 +149,7 @@ export type KindleMetadataTruncationReason =
   | "transport-failure";
 
 export interface KindleKfxScanCounts {
+  readonly fallback?: KindleKfxFallbackSummary;
   readonly total: number;
   readonly usable: number;
   readonly missing: number;
@@ -702,7 +704,7 @@ function kfxScanCounts(
     else if (usable) counts.usable += 1;
     else counts.insufficient += 1;
   }
-  return Object.freeze({ ...counts, failures: Object.freeze(failures) });
+  return Object.freeze({ ...counts, failures: Object.freeze(failures), fallback: sidecars.fallback });
 }
 
 function objectWithParsedMetadata(
@@ -1071,7 +1073,7 @@ async function enrichBookMetadata(
 }> {
   const eligibleObjectCount = objects.filter(isEligibleBookObject).length;
   const counters: MetadataCounters = {
-    attempted: 0,
+    attempted: kfxSidecars?.attemptedObjects ?? 0,
     parsed: 0,
     enriched: 0,
     failed: 0,
@@ -1085,8 +1087,8 @@ async function enrichBookMetadata(
     browserWriteAttempts: 0,
     browserWriteAccepted: 0,
     browserWriteFailed: false,
-    readBytes: 0,
-    budgetedBytes: 0,
+    readBytes: kfxSidecars?.readBytes ?? 0,
+    budgetedBytes: kfxSidecars?.budgetedBytes ?? 0,
   };
   const reasons = new Set<KindleMetadataTruncationReason>();
   const livePathCounts = liveCachePathCounts(objects);
@@ -1218,10 +1220,10 @@ async function enrichBookMetadata(
     if (!hasSupportedEmbeddedMetadata(object.filename)) {
       const sidecar = kfxSidecars?.byBookHandle.get(object.handle);
       if (sidecar?.state === "enriched") {
-        counters.attempted += 1;
-        counters.parsed += 1;
-        counters.readBytes += sidecar.readBytes;
-        counters.budgetedBytes += sidecar.budgetedBytes;
+        if (sidecar.readBytes === 0) {
+          counters.cached += 1;
+          counters.browserCached += 1;
+        } else counters.parsed += 1;
         if (hasParsedMetadata(sidecar.metadata)) counters.enriched += 1;
         const enrichedObject = objectWithParsedMetadata(object, sidecar.metadata);
         if (!hasSufficientKindleObjectDistinguishability(enrichedObject)) {
@@ -1589,6 +1591,8 @@ export async function buildKindleInventory(
   const kfxSidecars = limits.bookMetadata !== false && limits.kfxSidecarMetadata !== false
     ? await readKindleKfxSidecarMetadata(store, objects, {
         ...limits.kfxSidecarMetadata,
+        bookFallback: limits.kfxSidecarMetadata.bookFallback && issueCount === 0 && !stopped,
+        maxBookBytes: Math.min(limits.kfxSidecarMetadata.maxBookBytes ?? Infinity, limits.bookMetadata.maxObjectBytes),
         maxBooks: Math.min(
           limits.kfxSidecarMetadata.maxBooks ?? 2_000,
           limits.bookMetadata.maxObjects,
@@ -1601,7 +1605,10 @@ export async function buildKindleInventory(
           limits.kfxSidecarMetadata.maxTotalBytes ?? 128 * 1024 * 1024,
           limits.bookMetadata.maxTotalBytes,
         ),
-      }, operationOptions)
+      }, operationOptions, cacheContext && {
+        cache: cacheContext.cache,
+        evidence: (book) => cacheEvidenceFor(book, cacheContext, probePathCounts),
+      })
     : undefined;
 
   const readingSidecars = options.recordedReadingData

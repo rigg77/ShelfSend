@@ -97,16 +97,26 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
   }
   const kfx = inventory?.metadata?.kfx;
   if (kfx && status === "complete") {
-    const failures = Object.entries(kfx.failures ?? {}).map(([reason, count]) =>
-      `${count} × ${reason.replace(/^KFX_METADATA_/u, "").replaceAll("_", " ").toLowerCase()}`);
+    const describe = (counts: Readonly<Record<string, number | undefined>>) => Object.entries(counts).map(([reason, count]) =>
+      `${count} × ${reason.replace(/^KFX_METADATA_/u, "").replaceAll("_", " ").toLowerCase()}`).join(", ");
+    const failures = describe(kfx.failures ?? {});
+    const fallback = kfx.fallback;
+    const bookFailures = fallback && describe(fallback.failures);
     const details = [
       kfx.missing && `${kfx.missing} without a unique metadata folder`,
-      kfx.failed && `${kfx.failed} unreadable${failures.length ? ` (${failures.join(", ")})` : ""}`,
+      kfx.failed && `${kfx.failed} unreadable${failures.length ? ` (${failures})` : ""}`,
       kfx.limited && `${kfx.limited} over scan limits`,
       kfx.insufficient && `${kfx.insufficient} with too little information`,
     ].filter(Boolean);
     notices.push(`KFX trial · ${kfx.usable} of ${kfx.total} KFX files supplied usable metadata.`
       + (details.length ? ` ${details.join(", ")}.` : "")
+      + (fallback && (fallback.attempted || fallback.limited || fallback.cached)
+        ? ` Book file fallback recovered ${fallback.recovered} of ${fallback.attempted} tried`
+          + (fallback.cached ? `, ${fallback.cached} reused after live checks` : "")
+          + (bookFailures ? ` (${bookFailures})` : "")
+          + (fallback.overSize ? `, ${fallback.overSize} outside file size limit` : "")
+          + (fallback.limited > fallback.overSize ? `, ${fallback.limited - fallback.overSize} over scan budget` : "")
+          + "." : "")
       + (kfx.otherUnknown ? ` Other unidentified book files · ${kfx.otherUnknown}.` : "")
       + (inventory.metadata?.status === "partial" ? " Unmatched books stay blocked to avoid duplicates." : ""));
   }

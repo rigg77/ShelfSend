@@ -179,7 +179,10 @@ export function createSelfTestFilename(
   });
 }
 
+export function filenameKey(value: string): string {
+  return value.normalize("NFC").toLocaleLowerCase("en-US");
+}
+
 export function filenamesEqual(left: string, right: string): boolean {
-  return left.normalize("NFC").toLocaleLowerCase("en-US") ===
-    right.normalize("NFC").toLocaleLowerCase("en-US");
+  return filenameKey(left) === filenameKey(right);
 }
