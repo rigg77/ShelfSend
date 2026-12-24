@@ -87,6 +87,25 @@ describe("exact bounded KFX sidecar metadata", () => {
     expect(store.readRequests).toEqual([]);
   });
 
+  it.each(["assets", "metadata", "read", "parse"] as const)("identifies %s failures without device details", async (stage) => {
+    const store = new FakeKindleObjectStore();
+    const data = addKfxSidecar(store);
+    store.objects.set(11, { ...store.objects.get(11)!, filename: "Exact Book.kfx" });
+    if (stage === "assets") store.objects.delete(13);
+    if (stage === "metadata") store.objects.delete(14);
+    if (stage === "read") store.readObject = async () => { throw new Error("private device details"); };
+    if (stage === "parse") store.objectData.set(14, new Uint8Array(data.length));
+    const snapshot = await device(store).inventory({ kfxSidecarMetadata: { kfxOnly: true } });
+    const reason = {
+      assets: "assets folder missing or ambiguous", metadata: "metadata.kfx missing or ambiguous",
+      read: "metadata read", parse: "KFX_METADATA_INVALID_CONTAINER",
+    }[stage];
+    expect(snapshot.bookMetadata?.status).toBe("partial");
+    expect(snapshot.bookMetadata?.kfx?.failures).toEqual({ [reason]: 1 });
+    expect(snapshot.bookMetadata?.kfx?.failed).toBe(1);
+    expect(store.deletedHandles).toEqual([]);
+  });
+
   it("remains disabled by default and preserves ordinary .sdr pruning", async () => {
     const store = new FakeKindleObjectStore();
     addKfxSidecar(store);

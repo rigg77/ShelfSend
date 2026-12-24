@@ -29,6 +29,7 @@ import {
 import { isFatalTransportFailure } from "../error-diagnostics";
 import {
   readKindleKfxSidecarMetadata,
+  type KindleKfxFailure,
   type KindleKfxSidecarMetadataOptions,
   type KindleKfxSidecarMetadataResult,
 } from "./kfx-sidecar";
@@ -151,6 +152,7 @@ export interface KindleKfxScanCounts {
   readonly usable: number;
   readonly missing: number;
   readonly failed: number;
+  readonly failures: Readonly<Partial<Record<KindleKfxFailure, number>>>;
   readonly limited: number;
   readonly insufficient: number;
   readonly otherUnknown: number;
@@ -681,6 +683,7 @@ function kfxScanCounts(
   objects: readonly KindleInventoryObject[],
   sidecars: KindleKfxSidecarMetadataResult,
 ): KindleKfxScanCounts {
+  const failures: Partial<Record<KindleKfxFailure, number>> = {};
   const counts = { total: 0, usable: 0, missing: 0, failed: 0, limited: 0, insufficient: 0, otherUnknown: 0 };
   for (const object of objects) {
     if (!isEligibleBookObject(object) || object.bookMetadataState === "managed-token") continue;
@@ -692,12 +695,14 @@ function kfxScanCounts(
     counts.total += 1;
     const outcome = sidecars.byBookHandle.get(object.handle);
     if (!outcome) counts.missing += 1;
-    else if (outcome.state === "failed") counts.failed += 1;
-    else if (outcome.state === "skipped") counts.limited += 1;
+    else if (outcome.state === "failed") {
+      counts.failed += 1;
+      failures[outcome.reason] = (failures[outcome.reason] ?? 0) + 1;
+    } else if (outcome.state === "skipped") counts.limited += 1;
     else if (usable) counts.usable += 1;
     else counts.insufficient += 1;
   }
-  return Object.freeze(counts);
+  return Object.freeze({ ...counts, failures: Object.freeze(failures) });
 }
 
 function objectWithParsedMetadata(

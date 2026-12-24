@@ -97,9 +97,11 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
   }
   const kfx = inventory?.metadata?.kfx;
   if (kfx && status === "complete") {
+    const failures = Object.entries(kfx.failures ?? {}).map(([reason, count]) =>
+      `${count} × ${reason.replace(/^KFX_METADATA_/u, "").replaceAll("_", " ").toLowerCase()}`);
     const details = [
       kfx.missing && `${kfx.missing} without a unique metadata folder`,
-      kfx.failed && `${kfx.failed} unreadable`,
+      kfx.failed && `${kfx.failed} unreadable${failures.length ? ` (${failures.join(", ")})` : ""}`,
       kfx.limited && `${kfx.limited} over scan limits`,
       kfx.insufficient && `${kfx.insufficient} with too little information`,
     ].filter(Boolean);

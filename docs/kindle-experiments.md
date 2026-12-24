@@ -44,9 +44,13 @@ The browser requests `kfxSidecarMetadata: { kfxOnly: true }` after a successful 
 ### Checking the KFX trial on a Kindle
 
 1. Connect an unlocked Kindle in the browser. Let the normal self-test and inventory finish. No transfer is needed.
-2. Open **On Device**. The **KFX trial** line counts unmanaged KFX files with usable evidence and breaks down missing or ambiguous folders, failed reads, limits and insufficient metadata. It also counts other unidentified book files. These numbers are for diagnosis only.
+2. Open **On Device**. The **KFX trial** line counts unmanaged KFX files with usable evidence and breaks down missing or ambiguous folders, failed reads, limits and insufficient metadata. Failed reads include counts by stage or parser error. No filenames or device identifiers appear in the summary. The comparison also counts other unidentified book files. These numbers are for diagnosis only.
 3. Compare a known KFX title and author with the Kindle. Check that existing known copies still match. One unidentified book can keep unrelated library entries at **Kindle presence unknown**. Never treat a partial comparison as proof of absence.
 4. Disconnect in ShelfSend, reconnect and repeat. Record counts and any differences without sharing the device's files or identifiers.
+
+The document list omits files ending in `.settings` when the name is unmodified. The raw inventory retains them for safety checks. Unknown files without an extension remain visible. Neither file type participates in ebook matching.
+
+A missing folder indicates no unique matching `.sdr` directory. A folder listing error means its children could not be verified. If the directory matched, check the `assets` directory and `metadata.kfx` file results separately. A metadata read error precedes parsing. An unsupported version or invalid container result comes from the parser after a successful read. A failed metadata lookup does not establish that the ebook itself is damaged.
 
 Acceptance needs a real unmanaged KFX/AZW8 sample, verified live layout/container versions, a legally usable sanitized fixture, independently confirmed parsed fields, unchanged sidecar bytes, and diagnostics proving that only the expected sidecar was read. Repeat reconciliation after reconnect. Missing, ambiguous, conflicting, malformed, or unsupported-version evidence must remain unknown. Accept each physical format separately before enabling it outside the trial.
 

@@ -8,6 +8,8 @@ import type {
 import { filenamesEqual } from "./filenames";
 import type { KindleInventoryObject } from "./inventory";
 import {
+  KindleKfxMetadataError,
+  type KindleKfxMetadataErrorCode,
   parseKindleKfxMetadata,
   type KindleKfxMetadataParserOptions,
 } from "./kfx-metadata";
@@ -38,6 +40,12 @@ export type KindleKfxSidecarSkipReason =
   | "object-size"
   | "total-bytes";
 
+// Fixed labels only. USB errors can contain file paths or private identifiers.
+export type KindleKfxFailure =
+  | "folder listing" | "assets folder missing or ambiguous"
+  | "assets listing" | "metadata.kfx missing or ambiguous"
+  | "metadata read" | "metadata parse" | KindleKfxMetadataErrorCode;
+
 export type KindleKfxSidecarMetadataOutcome =
   | {
     readonly state: "enriched";
@@ -47,6 +55,7 @@ export type KindleKfxSidecarMetadataOutcome =
   }
   | {
     readonly state: "failed";
+    readonly reason: KindleKfxFailure;
   }
   | {
     readonly state: "skipped";
@@ -261,6 +270,7 @@ export async function readKindleKfxSidecarMetadata(
     }
     attemptedBooks += 1;
 
+    let stage: KindleKfxFailure = "folder listing";
     try {
       const sidecarChildren = await listExactKindleSidecarChildren(
         store,
@@ -269,8 +279,10 @@ export async function readKindleKfxSidecarMetadata(
         limits.maxChildObjects,
         operationOptions,
       );
+      stage = "assets folder missing or ambiguous";
       const assets = exactlyOneNamed(sidecarChildren, "assets", true);
       if (assets === undefined) throw new Error("Exact KFX assets folder is absent or ambiguous.");
+      stage = "assets listing";
       const assetChildren = await listExactKindleSidecarChildren(
         store,
         book.storageId,
@@ -278,6 +290,7 @@ export async function readKindleKfxSidecarMetadata(
         limits.maxChildObjects,
         operationOptions,
       );
+      stage = "metadata.kfx missing or ambiguous";
       const metadata = exactlyOneNamed(assetChildren, "metadata.kfx", false);
       if (metadata === undefined) throw new Error("Exact KFX metadata sidecar is absent or ambiguous.");
       if (metadata.compressedSize < 1 || metadata.compressedSize > limits.maxSidecarBytes) {
@@ -289,6 +302,7 @@ export async function readKindleKfxSidecarMetadata(
         continue;
       }
       budgetedBytes += metadata.compressedSize;
+      stage = "metadata read";
       const bytes = await store.readObject(metadata.handle, {
         ...operationOptions,
         maxBytes: metadata.compressedSize,
@@ -296,6 +310,7 @@ export async function readKindleKfxSidecarMetadata(
       if (bytes.byteLength !== metadata.compressedSize) {
         throw new Error("KFX metadata sidecar size changed during its bounded read.");
       }
+      stage = "metadata parse";
       const parsed = parseKindleKfxMetadata(bytes, limits.parser);
       byBookHandle.set(book.handle, Object.freeze({
         state: "enriched",
@@ -306,7 +321,8 @@ export async function readKindleKfxSidecarMetadata(
     } catch (error) {
       if (isAbort(error, operationOptions.signal)) throw error;
       if (isFatalTransportFailure(error)) throw error;
-      byBookHandle.set(book.handle, Object.freeze({ state: "failed" }));
+      const reason = error instanceof KindleKfxMetadataError ? error.code : stage;
+      byBookHandle.set(book.handle, Object.freeze({ state: "failed", reason }));
     }
   }
 

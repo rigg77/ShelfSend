@@ -112,11 +112,15 @@ describe("standalone Kindle inventory navigation", () => {
       ...inventory(),
       metadata: {
         status: "partial", eligible: 5, enriched: 1, failed: 1, skipped: 3, truncated: true,
-        kfx: { total: 4, usable: 1, missing: 1, failed: 1, limited: 1, insufficient: 0, otherUnknown: 1 },
+        kfx: {
+          total: 4, usable: 1, missing: 1, failed: 1, limited: 1, insufficient: 0, otherUnknown: 1,
+          failures: { KFX_METADATA_UNSUPPORTED_VERSION: 1 },
+        },
       },
     });
     const panel = await openInventory(root);
     expect(panel.textContent).toContain("1 of 4 KFX files supplied usable metadata");
+    expect(panel.textContent).toContain("1 unreadable (1 × unsupported version)");
     expect(panel.textContent).toContain("Other unidentified book files · 1");
     expect(panel.textContent).toContain("Unmatched books stay blocked");
   });
