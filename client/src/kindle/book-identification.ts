@@ -90,24 +90,26 @@ export interface TitlePage {
   more: boolean;
 }
 
-// Build the fielded query ourselves so typed punctuation cannot introduce
-// author/identifier fields. Prefix search finishes the last word as you type.
+// Let Open Library rank the complete title. Wildcards can match unrelated
+// edition titles, so use them only when someone asks for a broader search.
 export function titleQuery(title: string, broad = false): string | undefined {
-  if (!validTitle(title)) return;
+  title = title.trim();
+  if (!validTitle(title) || !/[\p{L}\p{N}]/u.test(title)) return;
+  if (!broad) return title;
   const words = title.toLocaleLowerCase("en-US").match(/[\p{L}\p{N}]+/gu) ?? [];
   const useful = words.filter((word) => !/^(the|a|an|and|or|not|of|to|in|for)$/u.test(word));
   const tokens = (useful.length ? useful : words).slice(0, 20);
   if (!tokens.length) return;
   const last = tokens.length - 1;
   if (tokens[last]!.length >= 3) tokens[last] += "*";
-  return "title:(" + tokens.join(broad ? " OR " : " AND ") + ")";
+  return "title:(" + tokens.join(" OR ") + ")";
 }
 
 export async function searchTitlePage(title: string, signal: AbortSignal, page = 1, broad = false): Promise<TitlePage> {
   const q = titleQuery(title.trim(), broad);
   if (!q || !Number.isSafeInteger(page) || page < 1 || page > 50) return { books: [], more: false };
   const url = new URL(ENDPOINT);
-  url.searchParams.set("q", q);
+  url.searchParams.set(broad ? "q" : "title", q);
   url.searchParams.set("fields", "title,author_name,first_publish_year");
   url.searchParams.set("limit", String(PAGE_SIZE));
   url.searchParams.set("page", String(page));

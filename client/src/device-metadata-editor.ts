@@ -128,8 +128,8 @@ export function editDeviceMetadata(options: {
     const term = query.value.trim();
     const words = titleQuery(term, broad);
     more.hidden = true;
-    broaden.hidden = !words || (!broad && !words.includes(" AND "));
-    broaden.textContent = broad ? "Match all words" : "Broaden search";
+    broaden.hidden = !words;
+    broaden.textContent = broad ? "Search by title" : "Broaden search";
     if (!append) {
       present([]);
       page = 0;

@@ -1012,7 +1012,7 @@ describe("AppController local conversion flow", () => {
       field.value = "Boo";
       field.dispatchEvent(new Event("input"));
       await vi.waitFor(() => expect(dialog.querySelector(".metadata-candidate-card")).not.toBeNull(), { timeout: 3000 });
-      expect(search.mock.calls[0]![0].searchParams.get("q")).toBe("title:(boo*)");
+      expect(search.mock.calls[0]![0].searchParams.get("title")).toBe("Boo");
       expect(dialog.querySelector(".metadata-candidate-card i")).toBeNull();
       const approve = dialog.querySelector<HTMLButtonElement>(".primary")!;
       expect(approve.disabled).toBe(true);

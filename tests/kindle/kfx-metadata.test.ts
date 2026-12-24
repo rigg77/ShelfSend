@@ -201,19 +201,38 @@ describe("device book identification", () => {
       expect(send).toHaveBeenCalledTimes(1);
       const [url, options] = send.mock.calls[0]!;
       expect(url.origin + url.pathname).toBe("https://openlibrary.org/search.json");
-      expect(Object.fromEntries(url.searchParams)).toEqual({ q: "title:(work*)", fields: "title,author_name,first_publish_year", limit: "20", page: "1" });
+      expect(Object.fromEntries(url.searchParams)).toEqual({ title: "A Work", fields: "title,author_name,first_publish_year", limit: "20", page: "1" });
       expect(options).toMatchObject({ credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" });
     } finally { vi.unstubAllGlobals(); }
   });
 
   it("allows partial titles and broader words without adding another provider field", () => {
-    expect(titleQuery("Pride and Preju")).toBe("title:(pride AND preju*)");
+    expect(titleQuery("Pride and Preju")).toBe("Pride and Preju");
     expect(titleQuery("Pride and Preju", true)).toBe("title:(pride OR preju*)");
-    expect(titleQuery("Title: A test (author:someone)")).toBe("title:(title AND test AND author AND someone*)");
-    expect(titleQuery("It")).toBe("title:(it)");
+    expect(titleQuery("Title: A test (author:someone)", true)).toBe("title:(title OR test OR author OR someone*)");
+    expect(titleQuery("It")).toBe("It");
     expect(titleQuery("id_amazon:B012345678")).toBeUndefined();
     expect(titleQuery("/documents/private")).toBeUndefined();
     expect(titleQuery("!?*")).toBeUndefined();
+  });
+
+  it("offers same-title books from different authors for a one-word search", async () => {
+    const lookup = vi.fn(async (url: URL) => Response.json({ docs:
+      url.searchParams.get("title") === "Quicksilver"
+        ? ["Neal Stephenson", "Callie Hart", "Jayne Ann Krentz"].map(author => ({
+          title: "Quicksilver", author_name: [author],
+        }))
+        : [{ title: "The golden treasury", author_name: ["Thomas Houghton"] }],
+    }));
+    vi.stubGlobal("fetch", lookup);
+    try {
+      const signal = new AbortController().signal;
+      const suggestions = searchOpenLibrary("Quicksilver", signal);
+      expect((await suggestions).map(book => book.authors[0])).toEqual(["Neal Stephenson", "Callie Hart", "Jayne Ann Krentz"]);
+      const wider = searchTitlePage("Quicksilver", signal, 1, true);
+      expect((await wider).books[0]?.title).toBe("The golden treasury");
+      expect(lookup.mock.calls[1]![0].searchParams.get("q")).toBe("title:(quicksilver*)");
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("paginates and keeps the publication year in otherwise identical results", async () => {
