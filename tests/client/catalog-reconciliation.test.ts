@@ -1010,7 +1010,11 @@ describe("catalog/Kindle reconciliation", () => {
       const revisit = start(); await revisit.prepare(mac,hardware);
       expect(revisit.reviews.get(id)?.approved).toBeUndefined();
       expect(await approvalIdentityForDevice(undefined,0x1949,0x9981)).toBeUndefined();
-    } finally { db.close(); vi.unstubAllGlobals(); }
+    } finally {
+      localStorage.removeItem("shelfsend.title-reviewed.v1");
+      db.close();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("identifies a book outside the catalog only on approval and rechecks the device evidence", async () => {
