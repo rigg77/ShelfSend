@@ -37,6 +37,8 @@ export interface KindleKfxSidecarMetadataOptions extends KindleKfxMetadataParser
   readonly kfxOnly?: boolean;
   /** Browser trial only. The low-level sidecar reader stays opt-in. */
   readonly bookFallback?: boolean;
+  /** Set only by an explicit On Device action in an idle USB session. */
+  readonly continueScan?: boolean;
   readonly maxBookBytes?: number;
   readonly maxBooks?: number;
   readonly maxSidecarBytes?: number;
@@ -63,6 +65,7 @@ export interface KindleKfxFallbackSummary {
   readonly recovered: number;
   readonly cached: number;
   readonly overSize: number;
+  readonly deferred: number;
   readonly limited: number;
   readonly failures: Readonly<Partial<Record<BookReadFailure, number>>>;
 }
@@ -317,6 +320,11 @@ export async function readKindleKfxSidecarMetadata(
   const maxBookBytes = Math.min(MAX_FALLBACK_BOOK_BYTES,
     boundedInteger(options.maxBookBytes, MAX_FALLBACK_BOOK_BYTES, 1, Number.MAX_SAFE_INTEGER, "maxBookBytes"),
     boundedInteger(options.maxInputBytes, MAX_FALLBACK_BOOK_BYTES, 1, Number.MAX_SAFE_INTEGER, "maxInputBytes"));
+  // The manual pass remains subject to the total book ceiling, per-file
+  // limit, byte limits and connection deadline. Sidecars retain their cap.
+  const manual = options.continueScan === true && options.bookFallback === true;
+  const fallbackBudget = manual ? 128 * 1024 * 1024 : MAX_FALLBACK_TOTAL_BYTES;
+  const sidecarBudget = manual ? Math.min(limits.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES) : limits.maxTotalBytes;
   let attemptedBooks = 0;
   let budgetedBytes = 0;
   let readBytes = 0;
@@ -370,7 +378,7 @@ export async function readKindleKfxSidecarMetadata(
         byBookHandle.set(book.handle, Object.freeze({ state: "skipped", reason: "object-size" }));
         continue;
       }
-      if (metadata.compressedSize > limits.maxTotalBytes - budgetedBytes) {
+      if (metadata.compressedSize > sidecarBudget - budgetedBytes) {
         byBookHandle.set(book.handle, Object.freeze({ state: "skipped", reason: "total-bytes" }));
         continue;
       }
@@ -416,6 +424,7 @@ export async function readKindleKfxSidecarMetadata(
   let fallbackBytes = 0;
   let cached = 0;
   let overSize = 0;
+  let deferred = 0;
   const eligible: KindleInventoryObject[] = [];
   const evidence = new Map<number, KindleMetadataCacheEvidence>();
   for (const book of candidates) {
@@ -467,8 +476,9 @@ export async function readKindleKfxSidecarMetadata(
   for (const book of eligible) {
     operationOptions.signal?.throwIfAborted();
     if (reused.has(book.handle)) continue;
-    if (attempted >= MAX_FALLBACK_BOOKS || book.size > MAX_FALLBACK_TOTAL_BYTES - fallbackBytes
+    if ((!manual && attempted >= MAX_FALLBACK_BOOKS) || book.size > fallbackBudget - fallbackBytes
       || book.size > limits.maxTotalBytes - budgetedBytes) {
+      if (!retries.has(book.handle)) deferred += 1;
       limited += 1;
       continue;
     }
@@ -525,7 +535,7 @@ export async function readKindleKfxSidecarMetadata(
   return Object.freeze({
     byBookHandle, attemptedObjects: attemptedObjects.size, readBytes, budgetedBytes,
     ...(options.bookFallback ? {
-      fallback: Object.freeze({ attempted, recovered, cached, limited, overSize, failures: Object.freeze(failures) }),
+      fallback: Object.freeze({ attempted, recovered, cached, limited, overSize, deferred, failures: Object.freeze(failures) }),
     } : {}),
   });
 }

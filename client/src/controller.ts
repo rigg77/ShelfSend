@@ -723,6 +723,7 @@ export class AppController {
       onCopyLog: () => { void this.copyLog(); },
       onCatalogConnectRequested: () => this.connect("catalog"),
       onCatalogDisconnectRequested: () => this.disconnect(),
+      onKindleScanRequested: () => this.refreshKindleInventory(),
       onKoboConnect: () => this.connectKobo(),
       onKoboDisconnect: () => this.disconnectKobo(),
       onKoboRefresh: () => this.#kobo ? this.#kobo.refresh(this.#view.activeCatalogProfileId) : this.connectKobo(),
@@ -1389,6 +1390,59 @@ export class AppController {
       }, connection));
       this.#markCatalogInventoryLastSeen();
       this.#connectionMode = undefined;
+    }
+  }
+
+  /** A fresh read-only inventory on the already self-tested connection. */
+  async refreshKindleInventory(): Promise<void> {
+    const connection = this.#connection;
+    const epoch = this.#deviceEpoch;
+    const signal = this.#deviceAbort?.signal;
+    if (!connection || !signal || signal.aborted || this.#connectionMode !== "catalog") return;
+    if (this.#catalogEventReconciliation) await this.#catalogEventReconciliation;
+    if (!this.#isActiveConnection(epoch, connection) || this.#hardwareBusy || this.#conversionPipelineBusy
+      || this.#disconnectPromise || this.#catalogSendBatch || this.#state.device.kind !== "ready"
+      || this.#state.selfTest.kind !== "passed" || this.#state.postConnectStage !== "idle"
+      || this.#state.catalogInventoryState === "loading" || this.#synchronizePendingCleanupFromStorage()
+      || this.#synchronizeReplacementCleanupsFromStorage().length) return;
+
+    this.#hardwareBusy = true;
+    try {
+      // A failed rescan must never authorize a transfer using the old result.
+      this.#clearCurrentCatalogInventoryAuthority();
+      this.#commit({ ...this.#state, postConnectStage: "inventory", catalogInventoryState: "loading", activeError: undefined });
+      const inventory = await connection.refreshInventory({
+        signal,
+        onProgress: this.#kindleInventoryProgressHandler(epoch, connection, signal),
+        aggregateTimeoutMs: this.#dependencies.connectInventoryTimeoutMs ?? DEFAULT_CONNECT_INVENTORY_TIMEOUT_MS,
+        deviceMetadataCache: "read-only",
+        kfxSidecarMetadata: { ...KFX_SIDECAR_TRIAL, continueScan: true, maxTotalBytes: 256 * 1024 * 1024 },
+        recordedReadingData: true,
+      });
+      if (!this.#isActiveConnection(epoch, connection)) return;
+      this.#logKindleMetadataCacheDiagnostics(inventory);
+      this.#commit({ ...this.#state, postConnectStage: "reconciliation" });
+      await this.#withCatalogDeadline(
+        (catalogSignal) => this.#reconcileCatalogInventory(inventory, connection, catalogSignal),
+        this.#dependencies.connectCatalogTimeoutMs ?? DEFAULT_CONNECT_CATALOG_TIMEOUT_MS,
+        "manual-inventory-reconciliation",
+        signal,
+      );
+    } catch (cause) {
+      if (epoch !== this.#deviceEpoch || this.#connection !== connection) return;
+      this.#clearCurrentCatalogInventoryAuthority();
+      const error = toAppError(cause, "The Kindle scan could not finish");
+      if (isFatalInventoryError(cause) || connection.closed) {
+        await this.#retireFaultedConnection(connection, error);
+      } else {
+        this.#commit({ ...this.#state, catalogInventoryState: "failed", activeError: error });
+      }
+    } finally {
+      if (epoch === this.#deviceEpoch && this.#connection === connection) {
+        this.#commit({ ...this.#state, postConnectStage: "idle",
+          catalogInventoryState: this.#catalogInventoryEpoch === epoch ? "ready" : "failed" });
+      }
+      this.#finishHardwareOperation();
     }
   }
 

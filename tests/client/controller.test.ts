@@ -971,6 +971,43 @@ describe("AppController local conversion flow", () => {
     });
   });
 
+  it("continues on the same USB connection without a chooser, another test write or any transfer", async () => {
+    const app = harness();
+    await app.controller.refreshKindleInventory();
+    expect(app.connection.refreshInventory).not.toHaveBeenCalled();
+    await app.controller.connect("catalog");
+    await Promise.all([app.controller.refreshKindleInventory(), app.controller.refreshKindleInventory()]);
+    expect(app.connection.refreshInventory).toHaveBeenCalledTimes(2);
+    expect(app.connection.refreshInventory).toHaveBeenLastCalledWith(expect.objectContaining({
+      deviceMetadataCache: "read-only",
+      kfxSidecarMetadata: { kfxOnly: true, bookFallback: true, continueScan: true, maxTotalBytes: 256 * 1024 * 1024 },
+      aggregateTimeoutMs: 600_000,
+    }));
+    expect(app.requestDevice).toHaveBeenCalledOnce();
+    expect(app.connection.runSelfTest).toHaveBeenCalledOnce();
+    expect(app.connection.disconnect).not.toHaveBeenCalled();
+    expect(app.connection.sendAzW3AndRefreshInventory).not.toHaveBeenCalled();
+    expect(app.controller.state).toMatchObject({ postConnectStage: "idle", catalogInventoryState: "ready" });
+  });
+
+  it("blocks sending after a failed rescan, allows retry, and retires a lost USB session", async () => {
+    const app = harness();
+    await app.controller.connect("catalog");
+    vi.mocked(app.connection.refreshInventory).mockRejectedValueOnce(new Error("inventory unavailable"));
+    await app.controller.refreshKindleInventory();
+    expect(app.controller.state.catalogInventoryState).toBe("failed");
+    await expect(app.controller.sendCatalogBook({ profileId: "profile-1", book: app.book }))
+      .rejects.toMatchObject({ code: "INVALID_STATE" });
+    await app.controller.refreshKindleInventory();
+    expect(app.controller.state.catalogInventoryState).toBe("ready");
+    vi.mocked(app.connection.refreshInventory).mockRejectedValueOnce(
+      Object.assign(new Error("session lost"), { code: "MTP_TRANSPORT_ERROR" }),
+    );
+    await app.controller.refreshKindleInventory();
+    expect(app.controller.state.device.kind).toBe("error");
+    expect(app.connection.sendAzW3AndRefreshInventory).not.toHaveBeenCalled();
+  });
+
   it("logs exact development timestamp evidence without unrelated private fields", async () => {
     const app = harness();
     const exactTimestamp = "2026-08-30T12:34:56Z";

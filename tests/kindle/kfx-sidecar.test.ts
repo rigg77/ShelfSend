@@ -462,6 +462,40 @@ describe("bounded KFX book fallback", () => {
     expect((await scan("b")).bookMetadata?.kfx?.fallback?.cached).toBe(0);
   });
 
+  it("finishes 1,000 small KFX books in a manual pass without reading the first 32 twice", async () => {
+    const store = new FakeKindleObjectStore();
+    const kindle = new KindleDevice(store, undefined, {
+      cache: createKindleMetadataCache({ persistence: null }),
+      identity: { key: "a".repeat(64), stability: "installation" },
+    });
+    for (let h = 11; h < 1011; h++) smallBook(store, h, h + ".kfx");
+    const initial = await kindle.inventory(trial);
+    expect(initial.bookMetadata?.kfx?.fallback).toMatchObject({ attempted: 32, deferred: 968 });
+    const next = await kindle.inventory({
+      deviceMetadataCache: "read-only",
+      kfxSidecarMetadata: { ...trial.kfxSidecarMetadata, continueScan: true, maxTotalBytes: 256 * 1024 * 1024 },
+    });
+    expect(next.bookMetadata?.kfx).toMatchObject({ usable: 1000, fallback: { attempted: 968, cached: 32, deferred: 0 } });
+    expect(store.readRequests).toHaveLength(1000);
+    expect(new Set(store.readRequests.map(r => r.handle)).size).toBe(1000);
+    expect(store.createRequests).toEqual([]);
+    expect(store.deletedHandles).toEqual([]);
+  });
+
+  it("caps a manual pass at 128 MiB of book reads and keeps the per-file limit", async () => {
+    const store = new FakeKindleObjectStore();
+    for (let h = 11; h <= 28; h++) {
+      const compressedSize = 8 * 1024 * 1024 + (h === 11 ? 1 : 0);
+      store.objects.set(h, objectInfo(h, { filename: h + ".kfx", parentHandle: 10, compressedSize }));
+    }
+    const snapshot = await device(store).inventory({
+      kfxSidecarMetadata: { ...trial.kfxSidecarMetadata, continueScan: true, maxTotalBytes: 256 * 1024 * 1024 },
+    });
+    expect(snapshot.bookMetadata?.budgetedByteCount).toBe(128 * 1024 * 1024);
+    expect(snapshot.bookMetadata?.kfx?.fallback).toMatchObject({ attempted: 16, deferred: 1, overSize: 1 });
+    expect(store.readRequests).toHaveLength(16);
+  });
+
   it("advances through a large readable collection without re-reading the first batch", async () => {
     const store = new FakeKindleObjectStore();
     const cache = createKindleMetadataCache({ persistence: null });

@@ -47,7 +47,7 @@ function handlers(): AppViewHandlers {
   const noop = () => undefined;
   return {
     onTargetProfileSaved: noop, onEpubSelected: noop, onConvert: noop, onDownloadConverted: noop,
-    onConnect: vi.fn(), onDisconnect: vi.fn(), onCatalogDisconnectRequested: vi.fn(), onSelfTest: vi.fn(), onSendIntegrated: noop,
+    onConnect: vi.fn(), onDisconnect: vi.fn(), onCatalogDisconnectRequested: vi.fn(), onKindleScanRequested: vi.fn(), onSelfTest: vi.fn(), onSendIntegrated: noop,
     onIntegratedOpenConfirmed: noop, onCleanupInspectionConfirmed: noop, onCopyLog: noop,
   };
 }
@@ -115,7 +115,7 @@ describe("standalone Kindle inventory navigation", () => {
         kfx: {
           total: 4, usable: 1, missing: 1, failed: 1, limited: 1, insufficient: 0, otherUnknown: 1,
           failures: { KFX_METADATA_UNSUPPORTED_VERSION: 1 },
-          fallback: { attempted: 1, recovered: 0, cached: 1, limited: 1, overSize: 1, failures: { "missing CONT signature": 1 } },
+          fallback: { attempted: 1, recovered: 0, cached: 1, limited: 1, overSize: 1, deferred: 0, failures: { "missing CONT signature": 1 } },
         },
       },
     });
@@ -126,6 +126,32 @@ describe("standalone Kindle inventory navigation", () => {
     expect(panel.textContent).toContain("1 unreadable (1 × unsupported version)");
     expect(panel.textContent).toContain("Other unidentified book files · 1");
     expect(panel.textContent).toContain("Unmatched books stay blocked");
+  });
+
+  it("offers Continue scan only for deferred work and disables scanning during USB operations", async () => {
+    const { root, view, callbacks } = await mount();
+    const button = () => root.querySelector<HTMLButtonElement>('[data-ui-action="continue-kindle-scan"]');
+    await openInventory(root);
+    expect(button()?.textContent).toBe("Scan again");
+    view.setCatalogKindleInventory({
+      ...inventory(),
+      metadata: {
+        status: "partial", eligible: 3, enriched: 1, failed: 0, skipped: 2, truncated: true,
+        kfx: {
+          total: 3, usable: 1, failures: {}, missing: 2, failed: 0, limited: 0, insufficient: 0, otherUnknown: 0,
+          fallback: { attempted: 1, recovered: 1, cached: 0, limited: 2, overSize: 0, deferred: 2, failures: {} },
+        },
+      },
+    });
+    expect(button()?.textContent).toBe("Continue scan");
+    expect(root.textContent).toContain("2 KFX files were deferred");
+    button()!.click();
+    expect(callbacks.onKindleScanRequested).toHaveBeenCalledOnce();
+    expect(callbacks.onCatalogDisconnectRequested).not.toHaveBeenCalled();
+    view.render({ ...READY, postConnectStage: "inventory", catalogInventoryState: "loading" });
+    expect(button()?.disabled).toBe(true);
+    view.render({ ...READY, device: { kind: "disconnected" } });
+    expect(button()).toBeNull();
   });
 
   it.each([false, true])("keeps the guarded Disconnect control working after a device-page refresh: %s", async (refresh) => {

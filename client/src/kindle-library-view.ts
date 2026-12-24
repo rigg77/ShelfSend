@@ -84,8 +84,8 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
   const notices: string[] = [];
   if (lastSeen) notices.push("This is the last available list, not a current check. Reconnect your Kindle to update it.");
   else if (failed) notices.push(inventory
-    ? "The latest check could not finish. Your last available list is still shown. Disconnect and reconnect your Kindle to try again."
-    : "The Kindle contents could not be read. Disconnect and reconnect your Kindle to try again.");
+    ? "The latest check could not finish. Your last available list is still shown. Select Scan again to retry on this connection."
+    : "The Kindle contents could not be read. Select Scan again to retry on this connection.");
   else if (loading && inventory) notices.push("Checking your Kindle. The last available list stays visible while it updates.");
   if (partial) notices.push(inventory?.truncated
     ? "The check reached its limit. These are the books and documents found so far; other files may not be listed."
@@ -96,6 +96,12 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
       : "Some titles and authors are unavailable. Those files are still listed by filename.");
   }
   const kfx = inventory?.metadata?.kfx;
+  const deferred = kfx?.fallback?.deferred ?? 0;
+  const scanButton = connected && !lastSeen && state.selfTest.kind === "passed"
+    && !state.pendingObjectCleanup && !state.pendingReplacementCleanups?.length
+    ? `<button type="button" data-ui-action="continue-kindle-scan"${disconnectBlocked || loading ? " disabled" : ""}
+        title="Check the connected Kindle again. Read up to 128 MiB of small KFX books locally.">${deferred ? "Continue scan" : "Scan again"}</button>`
+    : "";
   if (kfx && status === "complete") {
     const describe = (counts: Readonly<Record<string, number | undefined>>) => Object.entries(counts).map(([reason, count]) =>
       `${count} × ${reason.replace(/^KFX_METADATA_/u, "").replaceAll("_", " ").toLowerCase()}`).join(", ");
@@ -120,6 +126,9 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
       + (kfx.otherUnknown ? ` Other unidentified book files · ${kfx.otherUnknown}.` : "")
       + (inventory.metadata?.status === "partial" ? " Unmatched books stay blocked to avoid duplicates." : ""));
   }
+  if (deferred && scanButton && status === "complete") {
+    notices.push(`${deferred} KFX ${deferred === 1 ? "file was" : "files were"} deferred. Leave the Kindle connected and select Continue scan to check up to 128 MiB more. Files over 8 MiB still need separate metadata.`);
+  }
   const emptyTitle = !inventory ? connected ? failed ? "Unable to read Kindle contents" : "Reading your Kindle…" : "Connect your Kindle"
     : normalizedQuery && items.length > 0 ? "No matching books or documents"
     : lastSeen ? "No files in the last available list"
@@ -134,7 +143,7 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
     ? `${matchingItems.length.toLocaleString()} of ${items.length.toLocaleString()} files match your search`
     : `${items.length.toLocaleString()} ${items.length === 1 ? "book or document" : "books and documents"}${lastSeen || failed || loading ? " in the last available list" : partial ? " found so far" : ""}`;
   return `<section class="kindle-library-view" data-layout="${layout}" data-density="${density}" aria-labelledby="kindle-library-heading">
-    <header class="kindle-library-heading"><div><span class="library-eyebrow">Device library</span><h1 id="kindle-library-heading">On Device</h1><p>Books and documents on your Kindle, including those outside your libraries.</p></div><div class="kindle-library-actions"><span class="kindle-library-status" data-state="${status}" role="status">${statusLabel}</span>${disconnectButton}</div></header>
+    <header class="kindle-library-heading"><div><span class="library-eyebrow">Device library</span><h1 id="kindle-library-heading">On Device</h1><p>Books and documents on your Kindle, including those outside your libraries.</p></div><div class="kindle-library-actions"><span class="kindle-library-status" data-state="${status}" role="status">${statusLabel}</span>${scanButton}${disconnectButton}</div></header>
     ${notices.map((notice) => `<p class="kindle-library-notice" role="status">${escapeHtml(notice)}</p>`).join("")}
     <div class="kindle-library-toolbar"><label class="kindle-library-search"><span class="sr-only">Search Kindle contents</span>${libraryIcon("search")}<input id="kindle-inventory-search" data-ui-action="search-kindle-inventory" type="search" value="${escapeHtml(query)}" placeholder="Search Kindle by title, author, or filename…" autocomplete="off" /></label>${renderLibraryLayoutControls(snapshot)}</div>
     ${inventory ? `<div class="kindle-library-summary"><span>${escapeHtml(summary)}</span><span>${escapeHtml(scannedTime(inventory.scannedAt))}</span></div>` : ""}

@@ -73,6 +73,7 @@ export interface AppViewHandlers {
    * Kindle can be connected before a catalog book has been converted. */
   readonly onCatalogConnectRequested?: () => void | Promise<void>;
   readonly onCatalogDisconnectRequested?: () => void | Promise<void>;
+  readonly onKindleScanRequested?: () => void | Promise<void>;
   readonly onCatalogSendRequested?: (request: CatalogSendRequest) => void | Promise<void>;
   readonly onCatalogSendBatchFinished?: (result: CatalogSendBatchResult) => void | Promise<void>;
   readonly onCatalogRemoveRequested?: (request: CatalogRemoveRequest) => void | Promise<void>;
@@ -1182,6 +1183,10 @@ export class AppView {
   }
 
   #bindCatalogResultActions(scope: ParentNode = this.#root): void {
+    scope.querySelector<HTMLButtonElement>('button[data-ui-action="continue-kindle-scan"]')?.addEventListener("click", () => {
+      if (this.#catalog.snapshot.sendBusy || this.#catalog.snapshot.bulkActionBusy) return;
+      void this.#handlers.onKindleScanRequested?.();
+    });
     scope.querySelectorAll<HTMLButtonElement>('button[data-ui-action="disconnect-catalog-device"]').forEach((button) => button.addEventListener("click", () => {
       void this.#catalog.requestDisconnect();
     }));
