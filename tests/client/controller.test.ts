@@ -961,6 +961,7 @@ describe("AppController local conversion flow", () => {
     expect(app.connection.runSelfTest).toHaveBeenCalledOnce();
     expect(app.connection.refreshInventory).toHaveBeenCalledOnce();
     expect(app.connection.refreshInventory).toHaveBeenCalledWith(expect.objectContaining({
+      kfxSidecarMetadata: { kfxOnly: true },
       deviceMetadataCache: "read-write",
       onObjectState: expect.any(Function),
     }));
@@ -2513,7 +2514,7 @@ describe("AppController local conversion flow", () => {
     expect(removeBooks).toHaveBeenCalledWith(
       [object.handle],
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      expect.objectContaining({ signal: expect.any(AbortSignal), deviceMetadataCache: "read-write" }),
+      expect.objectContaining({ signal: expect.any(AbortSignal), deviceMetadataCache: "read-write", kfxSidecarMetadata: { kfxOnly: true } }),
     );
   });
 
@@ -2586,7 +2587,7 @@ describe("AppController local conversion flow", () => {
     expect(app.connection.removeBooksAndRefreshInventory).toHaveBeenCalledWith(
       [current.handle, prior.handle],
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      expect.objectContaining({ signal: expect.any(AbortSignal), deviceMetadataCache: "read-write" }),
+      expect.objectContaining({ signal: expect.any(AbortSignal), deviceMetadataCache: "read-write", kfxSidecarMetadata: { kfxOnly: true } }),
     );
   });
 
@@ -2874,6 +2875,7 @@ describe("AppController local conversion flow", () => {
       expect.objectContaining({
         signal: expect.any(AbortSignal),
         aggregateTimeoutMs: expect.any(Number),
+        kfxSidecarMetadata: { kfxOnly: true },
         deviceMetadataCache: "read-write",
         onObjectState: expect.any(Function),
       }),

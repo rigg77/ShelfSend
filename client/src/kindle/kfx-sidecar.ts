@@ -25,6 +25,8 @@ const HARD_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 const HARD_MAX_CHILD_OBJECTS = 256;
 
 export interface KindleKfxSidecarMetadataOptions extends KindleKfxMetadataParserOptions {
+  /** Keep AZW8 outside the KFX physical trial, including on mixed devices. */
+  readonly kfxOnly?: boolean;
   readonly maxBooks?: number;
   readonly maxSidecarBytes?: number;
   readonly maxTotalBytes?: number;
@@ -248,6 +250,8 @@ export async function readKindleKfxSidecarMetadata(
   let budgetedBytes = 0;
 
   for (const book of objects) {
+    if (options.kfxOnly && !/\.kfx$/iu.test(book.filename)) continue;
+    // Still check every supported extension for conflicting claims on the same sibling.
     const sidecar = findExactKindleSiblingSidecar(objects, book, supportedBookExtensions);
     if (sidecar === undefined) continue;
     operationOptions.signal?.throwIfAborted();

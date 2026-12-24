@@ -146,7 +146,19 @@ export type KindleMetadataTruncationReason =
   | "total-bytes"
   | "transport-failure";
 
+export interface KindleKfxScanCounts {
+  readonly total: number;
+  readonly usable: number;
+  readonly missing: number;
+  readonly failed: number;
+  readonly limited: number;
+  readonly insufficient: number;
+  readonly otherUnknown: number;
+}
+
 export interface KindleInventoryMetadataSummary {
+  /** Aggregate comparison diagnostics only. Never use these counts as match evidence. */
+  readonly kfx?: KindleKfxScanCounts;
   readonly status: "disabled" | "complete" | "partial";
   readonly eligibleObjectCount: number;
   readonly attemptedObjectCount: number;
@@ -370,9 +382,8 @@ export interface KindleInventoryOptions extends KindleOperationOptions {
   /** Enabled with conservative limits by default; `false` performs metadata-only hierarchy enumeration. */
   readonly bookMetadata?: false | KindleInventoryMetadataOptions;
   /**
-   * Internal physical-acceptance gate. Default-off so normal inventory keeps
-   * treating KFX/AZW8 metadata as unavailable until a real Kindle validates
-   * the exact sidecar hierarchy and format subset.
+   * Off unless explicitly requested by the caller. The browser's physical
+   * trial requests only KFX on normal scans after the safe-write check.
    */
   readonly kfxSidecarMetadata?: false | KindleKfxSidecarMetadataOptions;
   /** Internal default-off gate pending controlled physical KRDS fixtures. */
@@ -664,6 +675,29 @@ function hasParsedMetadata(metadata: KindleBookMetadata): boolean {
     || metadata.authors.length > 0
     || metadata.identifiers.length > 0
     || metadata.language !== undefined;
+}
+
+function kfxScanCounts(
+  objects: readonly KindleInventoryObject[],
+  sidecars: KindleKfxSidecarMetadataResult,
+): KindleKfxScanCounts {
+  const counts = { total: 0, usable: 0, missing: 0, failed: 0, limited: 0, insufficient: 0, otherUnknown: 0 };
+  for (const object of objects) {
+    if (!isEligibleBookObject(object) || object.bookMetadataState === "managed-token") continue;
+    const usable = hasSufficientKindleObjectDistinguishability(object);
+    if (kindleBookExtension(object.filename) !== "kfx") {
+      if (!usable) counts.otherUnknown += 1;
+      continue;
+    }
+    counts.total += 1;
+    const outcome = sidecars.byBookHandle.get(object.handle);
+    if (!outcome) counts.missing += 1;
+    else if (outcome.state === "failed") counts.failed += 1;
+    else if (outcome.state === "skipped") counts.limited += 1;
+    else if (usable) counts.usable += 1;
+    else counts.insufficient += 1;
+  }
+  return Object.freeze(counts);
 }
 
 function objectWithParsedMetadata(
@@ -1604,7 +1638,9 @@ export async function buildKindleInventory(
     issues: Object.freeze(issues.slice()),
     issueCount,
     scannedObjectCount: objects.length,
-    bookMetadata: enrichment.summary,
+    bookMetadata: kfxSidecars
+      ? Object.freeze({ ...enrichment.summary, kfx: kfxScanCounts(enrichment.objects, kfxSidecars) })
+      : enrichment.summary,
     metadataCacheDiagnostics: enrichment.cacheDiagnostics,
   });
   exactObjectInfoByInventory.set(inventory, exactObjectInfo);

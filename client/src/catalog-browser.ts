@@ -1,3 +1,4 @@
+import type { KindleKfxScanCounts } from "./kindle/inventory";
 import { AppError, toAppError } from "./app-error";
 import { isKoboReader, koboReady, readerComparisonComplete, readerCounts, readerName, readerStatuses, type CatalogKoboState } from "./reader-ui";
 import { hardcoverLookupIdentifiers } from "../../shared/hardcover-identifiers.js";
@@ -399,6 +400,7 @@ export interface CatalogKindleInventory {
     readonly status: "disabled" | "complete" | "partial";
     readonly eligible: number;
     readonly enriched: number;
+    readonly kfx?: KindleKfxScanCounts;
     readonly failed: number;
     readonly skipped: number;
     readonly truncated: boolean;

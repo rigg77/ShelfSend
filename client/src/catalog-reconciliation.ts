@@ -546,6 +546,7 @@ export async function reconcileCatalogIndexes(
           status: snapshot.bookMetadata.status,
           eligible: snapshot.bookMetadata.eligibleObjectCount,
           enriched: snapshot.bookMetadata.enrichedObjectCount,
+          ...(snapshot.bookMetadata.kfx ? { kfx: snapshot.bookMetadata.kfx } : {}),
           failed: snapshot.bookMetadata.failedObjectCount,
           skipped: snapshot.bookMetadata.skippedObjectCount,
           truncated: snapshot.bookMetadata.truncated,

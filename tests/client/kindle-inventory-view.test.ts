@@ -106,6 +106,21 @@ afterEach(() => {
 });
 
 describe("standalone Kindle inventory navigation", () => {
+  it("reports KFX coverage separately from other unknown files on a current scan", async () => {
+    const { root, view } = await mount();
+    view.setCatalogKindleInventory({
+      ...inventory(),
+      metadata: {
+        status: "partial", eligible: 5, enriched: 1, failed: 1, skipped: 3, truncated: true,
+        kfx: { total: 4, usable: 1, missing: 1, failed: 1, limited: 1, insufficient: 0, otherUnknown: 1 },
+      },
+    });
+    const panel = await openInventory(root);
+    expect(panel.textContent).toContain("1 of 4 KFX files supplied usable metadata");
+    expect(panel.textContent).toContain("Other unidentified book files · 1");
+    expect(panel.textContent).toContain("Unmatched books stay blocked");
+  });
+
   it.each([false, true])("keeps the guarded Disconnect control working after a device-page refresh: %s", async (refresh) => {
     const { root, view, callbacks } = await mount();
     await openInventory(root);

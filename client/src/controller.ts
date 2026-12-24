@@ -256,6 +256,9 @@ const DEFAULT_PRE_UPLOAD_CATALOG_TIMEOUT_MS = 120_000;
 const DEFAULT_SOURCE_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_OPEN_DEVICE_TIMEOUT_MS = 120_000;
 const DEFAULT_SELF_TEST_OPERATION_TIMEOUT_MS = 120_000;
+// Physical trial on routine scans only. Recovery and exact replacement checks
+// must keep their separate inventory policies.
+const KFX_SIDECAR_TRIAL = Object.freeze({ kfxOnly: true });
 const DEFAULT_CONNECT_INVENTORY_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_POST_UPLOAD_INVENTORY_TIMEOUT_MS = 2 * 60_000;
 const DEFAULT_REMOVE_OPERATION_TIMEOUT_MS = 5 * 60_000;
@@ -2378,6 +2381,7 @@ export class AppController {
             this.#dependencies.postUploadInventoryTimeoutMs ?? DEFAULT_POST_UPLOAD_INVENTORY_TIMEOUT_MS,
           deviceMetadataCache: "read-write",
           onObjectState: this.#objectStateHandler("metadata-cache", undefined, connection.details),
+          kfxSidecarMetadata: KFX_SIDECAR_TRIAL,
           recordedReadingData: true,
         },
       );
@@ -2795,6 +2799,7 @@ export class AppController {
             ?? DEFAULT_POST_UPLOAD_INVENTORY_TIMEOUT_MS,
           deviceMetadataCache: "read-write",
           onObjectState: this.#objectStateHandler("metadata-cache", undefined, connection.details),
+          kfxSidecarMetadata: KFX_SIDECAR_TRIAL,
           recordedReadingData: true,
         },
       );
@@ -3300,6 +3305,7 @@ export class AppController {
             this.#dependencies.connectInventoryTimeoutMs ?? DEFAULT_CONNECT_INVENTORY_TIMEOUT_MS,
           deviceMetadataCache: "read-write",
           onObjectState: this.#objectStateHandler("metadata-cache", undefined, connection.details),
+          kfxSidecarMetadata: KFX_SIDECAR_TRIAL,
           recordedReadingData: true,
         });
       } catch (inventoryError) {

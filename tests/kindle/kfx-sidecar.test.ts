@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { reconcileCatalogIndexes } from "../../client/src/catalog-reconciliation";
 import {
   KindleDevice,
   MTP_OBJECT_FORMAT_ASSOCIATION,
@@ -42,6 +43,50 @@ function addKfxSidecar(store: FakeKindleObjectStore): Uint8Array {
 }
 
 describe("exact bounded KFX sidecar metadata", () => {
+  it("checks KFX sidecars again on reconnect and blocks absence when evidence disappears", async () => {
+    const store = new FakeKindleObjectStore();
+    const bytes = addKfxSidecar(store);
+    const original = bytes.slice();
+    store.objects.set(11, { ...store.objects.get(11)!, filename: "Exact Book.KFX" });
+    const scan = async () => {
+      const snapshot = await device(store).inventory({ kfxSidecarMetadata: { kfxOnly: true } });
+      return reconcileCatalogIndexes([{
+        profileId: "library",
+        generatedAt: "2026-09-03T12:00:00Z",
+        entries: [{
+          bookId: "another", sourceFilename: "Another.epub", sourceFormat: "EPUB", sourceSize: 123,
+          contentHash: "a".repeat(64), identifiers: [], title: "Another", authors: ["Someone Else"], deliveries: [],
+        }],
+      }], snapshot, { deviceLabel: "Kindle" });
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const result = await scan();
+      expect(result.inventory.metadata?.kfx).toMatchObject({ total: 1, usable: 1, otherUnknown: 0 });
+      expect(result.statuses.get("another")).toBe("not-on-kindle");
+    }
+    expect(store.readRequests.map(({ handle }) => handle)).toEqual([14, 14]);
+    expect(store.objectData.get(14)).toEqual(original);
+    store.objects.delete(12);
+    const missing = await scan();
+    expect(missing.inventory.metadata?.kfx).toMatchObject({ total: 1, missing: 1, usable: 0 });
+    expect(missing.statuses.get("another")).toBe("unknown");
+    expect(store.deletedHandles).toEqual([]);
+    expect(store.readRequests).toHaveLength(2);
+  });
+
+  it("leaves AZW8 off in the trial and rejects shared KFX and AZW8 sidecar names", async () => {
+    const store = new FakeKindleObjectStore();
+    addKfxSidecar(store);
+    const options = { kfxSidecarMetadata: { kfxOnly: true } };
+    const first = await device(store).inventory(options);
+    expect(first.bookMetadata?.kfx).toMatchObject({ total: 0, otherUnknown: 1 });
+    store.objects.set(15, objectInfo(15, { parentHandle: 10, filename: "Exact Book.kfx" }));
+    const second = await device(store).inventory(options);
+    expect(second.bookMetadata?.kfx).toMatchObject({ total: 1, missing: 1, otherUnknown: 1 });
+    expect(second.bookMetadata?.status).toBe("partial");
+    expect(store.readRequests).toEqual([]);
+  });
+
   it("remains disabled by default and preserves ordinary .sdr pruning", async () => {
     const store = new FakeKindleObjectStore();
     addKfxSidecar(store);

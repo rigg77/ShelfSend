@@ -95,6 +95,19 @@ export function renderKindleLibraryView(state: AppState, snapshot: CatalogBrowse
       ? "Book titles and authors are still being read. Files without those details are shown by filename."
       : "Some titles and authors are unavailable. Those files are still listed by filename.");
   }
+  const kfx = inventory?.metadata?.kfx;
+  if (kfx && status === "complete") {
+    const details = [
+      kfx.missing && `${kfx.missing} without a unique metadata folder`,
+      kfx.failed && `${kfx.failed} unreadable`,
+      kfx.limited && `${kfx.limited} over scan limits`,
+      kfx.insufficient && `${kfx.insufficient} with too little information`,
+    ].filter(Boolean);
+    notices.push(`KFX trial · ${kfx.usable} of ${kfx.total} KFX files supplied usable metadata.`
+      + (details.length ? ` ${details.join(", ")}.` : "")
+      + (kfx.otherUnknown ? ` Other unidentified book files · ${kfx.otherUnknown}.` : "")
+      + (inventory.metadata?.status === "partial" ? " Unmatched books stay blocked to avoid duplicates." : ""));
+  }
   const emptyTitle = !inventory ? connected ? failed ? "Unable to read Kindle contents" : "Reading your Kindle…" : "Connect your Kindle"
     : normalizedQuery && items.length > 0 ? "No matching books or documents"
     : lastSeen ? "No files in the last available list"

@@ -11,7 +11,7 @@ Automated fixtures verify software bounds, operation ordering, and rejection of 
 | Exact-byte self-test | Runs on every clean connection before normal inventory and write readiness; policy remains `always` | Expanded physical connection, transfer, recovery, and reconnect acceptance |
 | Managed EPUB update | Available only for one freshly revalidated stale ShelfSend-managed presentation; upload, verify, and durably record before exact old-copy deletion | Physical success and interruption matrix |
 | `GetPartialObject` (`0x101b`) | Development diagnostic only; production metadata uses bounded full-object reads | Advertised support, correct bounded responses, transport faults, and measured benefit |
-| KFX/AZW8 metadata sidecar | `kfxSidecarMetadata: false`; ordinary inventory retains conservative incomplete metadata | Exact physical layout, parser fields, and reconciliation |
+| KFX/AZW8 metadata sidecar | This physical trial opts into KFX only during routine inventory. AZW8 stays disabled | Exact physical layout, parser fields, and reconciliation |
 | Semantic reading status | `readingSidecars: false` and independent browser presentation gate disabled | Trustworthy percentage semantics and an independently proven explicit Read/Unread field |
 | Recorded reading data | Separate read-only `recordedReadingData: true` observations shown for a confirmed copy in book details | Integrated physical drawer/deployment acceptance; observations never establish completion |
 
@@ -37,9 +37,18 @@ Before integrating partial reads into production, capture physical advertised op
 
 ## KFX/AZW8 metadata sidecars
 
-Normal hierarchy traversal prunes `.sdr` descendants. The default-off reader permits only the exact unique sibling `<book stem>.sdr/assets/metadata.kfx`, with fresh live parent checks. Defaults bound inspection to 2,000 books, 32 direct children per folder, 4 MiB per sidecar, and 128 MiB total. Its CONT/ENTY/PackedIon parser keeps only bounded title, author, identifier, and language fields. It never downloads the main KFX/AZW8 book as a fallback.
+Normal hierarchy traversal prunes `.sdr` descendants. The reader permits only the exact unique sibling `<book stem>.sdr/assets/metadata.kfx`, with fresh live parent checks. Defaults bound inspection to 2,000 books, 32 direct children per folder, 4 MiB per sidecar, and 128 MiB total. Its CONT/ENTY/PackedIon parser keeps only bounded title, author, identifier, and language fields. It never downloads the main KFX/AZW8 book as a fallback.
 
-Acceptance needs a real unmanaged KFX/AZW8 sample, verified live layout/container versions, a legally usable sanitized fixture, independently confirmed parsed fields, unchanged sidecar bytes, and diagnostics proving that only the expected sidecar was read. Repeat reconciliation after reconnect. Missing, ambiguous, conflicting, malformed, or unsupported-version evidence must remain unknown. Accept each physical format subset separately; otherwise retain `kfxSidecarMetadata: false`.
+The browser requests `kfxSidecarMetadata: { kfxOnly: true }` after a successful self-test and on regular refreshes after sending or removing a book. The inventory API still defaults to off. Recovery and exact replacement checks keep their existing policies. An AZW8 and a KFX with the same stem still conflict.
+
+### Checking the KFX trial on a Kindle
+
+1. Connect an unlocked Kindle in the browser. Let the normal self-test and inventory finish. No transfer is needed.
+2. Open **On Device**. The **KFX trial** line counts unmanaged KFX files with usable evidence and breaks down missing or ambiguous folders, failed reads, limits and insufficient metadata. It also counts other unidentified book files. These numbers are for diagnosis only.
+3. Compare a known KFX title and author with the Kindle. Check that existing known copies still match. One unidentified book can keep unrelated library entries at **Kindle presence unknown**. Never treat a partial comparison as proof of absence.
+4. Disconnect in ShelfSend, reconnect and repeat. Record counts and any differences without sharing the device's files or identifiers.
+
+Acceptance needs a real unmanaged KFX/AZW8 sample, verified live layout/container versions, a legally usable sanitized fixture, independently confirmed parsed fields, unchanged sidecar bytes, and diagnostics proving that only the expected sidecar was read. Repeat reconciliation after reconnect. Missing, ambiguous, conflicting, malformed, or unsupported-version evidence must remain unknown. Accept each physical format separately before enabling it outside the trial.
 
 ## Reading data and semantic status
 
