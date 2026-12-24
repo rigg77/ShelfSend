@@ -2810,7 +2810,7 @@ export class AppController {
       const item = presentedById.get(target.itemId);
       const raw = rawById.get(target.itemId);
       const bookStatus = this.#view.catalogKindleStatus(target.bookId);
-      const exactCurrentPresentation = item?.match === "confirmed" && bookStatus === "confirmed";
+      const exactCurrentPresentation = item?.match === "confirmed" && !item.manuallyMatched && bookStatus === "confirmed";
       const exactPriorPresentation = item?.stalePresentation === true
         && item.managed === true
         && item.match === "possible"
@@ -3980,6 +3980,10 @@ export class AppController {
       throw new AppError("CATALOG_REQUEST_FAILED", "Reconnect and complete the current Kindle comparison before saving this choice");
     }
     const item = this.#catalogInventory?.items.find(({ id }) => id === request.itemId);
+    if (request.decision === "same-book" && (item?.match === "confirmed"
+      || item?.candidates?.some((entry) => entry.decision === "same-book" && entry.bookId !== request.bookId))) {
+      throw new AppError("CATALOG_REQUEST_FAILED", "This file already has a match. Undo the other choice first.");
+    }
     if (!item?.candidates?.some(({ profileId, bookId }) =>
       profileId === request.profileId && bookId === request.bookId)) {
       throw new AppError("CATALOG_REQUEST_FAILED", "This match candidate is no longer present in the current Kindle inventory");

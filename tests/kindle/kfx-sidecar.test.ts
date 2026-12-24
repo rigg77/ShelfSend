@@ -462,6 +462,30 @@ describe("bounded KFX book fallback", () => {
     expect((await scan("b")).bookMetadata?.kfx?.fallback?.cached).toBe(0);
   });
 
+  it("finds late metadata in a book with many resources without increasing sidecar limits", async () => {
+    const store = new FakeKindleObjectStore();
+    const data = kfxContainer([
+      ...Array.from({ length: 3000 }, (_, i) => kfxEntity(417, i + 1, ionObject([]))),
+      kfxEntity(258, 1, ionObject([[153, ionString("Late title")], [222, ionString("Example Author")]])),
+    ]);
+    store.objects.set(11, objectInfo(11, { parentHandle: 10, filename: "Example.kfx", compressedSize: data.length }));
+    store.objectData.set(11, data);
+    const result = await device(store).inventory(trial);
+    expect(result.objects[0]?.title).toBe("Late title");
+    expect(result.bookMetadata?.kfx?.fallback?.recovered).toBe(1);
+    const capped = await device(store).inventory({ kfxSidecarMetadata: {
+      ...trial.kfxSidecarMetadata, maxEntities: 256,
+    } });
+    expect(capped.bookMetadata?.kfx?.fallback?.failures).toEqual({ KFX_METADATA_ENTITY_LIMIT: 1 });
+    addKfxSidecar(store);
+    store.objects.set(11, { ...store.objects.get(11)!, filename: "Exact Book.kfx" });
+    store.objects.set(14, { ...store.objects.get(14)!, compressedSize: data.length });
+    store.objectData.set(14, data);
+    const sidecar = await device(store).inventory(trial);
+    expect(sidecar.bookMetadata?.kfx?.failures).toEqual({ KFX_METADATA_ENTITY_LIMIT: 1 });
+    expect(sidecar.bookMetadata?.kfx?.fallback?.attempted).toBe(0);
+  });
+
   it("finishes 1,000 small KFX books in a manual pass without reading the first 32 twice", async () => {
     const store = new FakeKindleObjectStore();
     const kindle = new KindleDevice(store, undefined, {

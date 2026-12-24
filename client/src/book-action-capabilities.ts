@@ -72,7 +72,7 @@ export function hasExactCurrentKindleAssociation(bookId: string, snapshot: Catal
     && snapshot.kindleInventory.matching?.status === "complete"
     && snapshot.kindleInventory.items.some((item) => (
       item.bookId === bookId && (
-        item.match === "confirmed"
+        (item.match === "confirmed" && !item.manuallyMatched)
         || (item.stalePresentation === true && item.managed === true && item.match === "possible")
       )
     ));
@@ -319,7 +319,7 @@ export function bulkBookActionCapabilities(
   const removeCount = !busy && deviceReadyToRemove(state, snapshot)
     ? new Set((snapshot.kindleInventory?.items ?? [])
         .filter((item) => item.bookId && selectedBookIds.has(item.bookId) && (
-          item.match === "confirmed"
+          (item.match === "confirmed" && !item.manuallyMatched)
           || (item.match === "possible" && item.managed && item.stalePresentation)
         ))
         .map((item) => item.bookId)).size

@@ -20,7 +20,10 @@ const DEFAULT_MAX_AUTHORS = 64;
 const DEFAULT_MAX_IDENTIFIERS = 64;
 
 const HARD_MAX_INPUT_BYTES = 16 * 1024 * 1024;
-const HARD_MAX_ENTITIES = 2_048;
+// A full book can have thousands of layout and resource entries. Bound the
+// descriptor walk separately from decoding the two types of metadata records.
+const HARD_MAX_ENTITIES = 8_192;
+export const KFX_BOOK_DESCRIPTOR_LIMIT = HARD_MAX_ENTITIES;
 const HARD_MAX_FIELDS = 65_536;
 const HARD_MAX_DEPTH = 64;
 const HARD_MAX_STRING_BYTES = 256 * 1024;
@@ -50,7 +53,12 @@ export type KindleKfxMetadataErrorCode =
   | "KFX_METADATA_DECODED_TOTAL_LIMIT"
   | "KFX_METADATA_CONFLICT";
 
+type ConflictField = "titles" | "metadata keys" | "ASIN identifiers" | "content identifiers";
+
 export type KindleKfxFormatDetail =
+  | "DRMION header" | "ZIP header" | "PalmDB header" | "PDF header" | "standalone Ion header"
+  | "duplicate entity" | "overlapping entities" | "duplicate property"
+  | "metadata entity limit" | "book descriptor limit" | `conflicting ${ConflictField}`
   | "short CONT header" | "missing CONT signature" | "invalid CONT length"
   | "invalid descriptor table" | "invalid entity bounds"
   | `unsupported CONT version ${number}` | `unsupported ENTY version ${number}`;
@@ -188,12 +196,23 @@ function safeU64(view: DataView, offset: number): number {
   return Number(value);
 }
 
+// Classify a few known signatures only. Never emit private bytes, search for
+// a header in the middle of an object or try to unwrap protected content.
+function otherHeader(bytes: Uint8Array): KindleKfxFormatDetail {
+  if (ascii(bytes, 0, 8) === "\xeaDRMION\xee") return "DRMION header";
+  if (ascii(bytes, 0, 4) === "PK\x03\x04") return "ZIP header";
+  if (ascii(bytes, 0, 5) === "%PDF-") return "PDF header";
+  if (matches(bytes, 0, ION_MAGIC)) return "standalone Ion header";
+  if (bytes.length >= 68 && ascii(bytes, 60, 8) === "BOOKMOBI") return "PalmDB header";
+  return "missing CONT signature";
+}
+
 function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly EntityDescriptor[] {
   if (bytes.byteLength < CONTAINER_DESCRIPTOR_OFFSET) {
     fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata is too short.", "short CONT header");
   }
   if (ascii(bytes, 0, 4) !== CONT_MAGIC) {
-    fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata has no CONT signature.", "missing CONT signature");
+    fail("KFX_METADATA_INVALID_CONTAINER", "KFX metadata has no CONT signature.", otherHeader(bytes));
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   checkBlockVersion(view, "CONT");
@@ -204,16 +223,21 @@ function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly Ent
 
   const descriptors: EntityDescriptor[] = [];
   const descriptorKeys = new Set<string>();
+  let metadataCount = 0;
   let offset = CONTAINER_DESCRIPTOR_OFFSET;
   while (!matches(bytes, offset, ION_MAGIC)) {
     if (offset + ENTITY_DESCRIPTOR_BYTES > headerLength) {
       fail("KFX_METADATA_INVALID_CONTAINER", "KFX CONT descriptor table has no bounded terminator.", "invalid descriptor table");
     }
     if (descriptors.length >= limits.maxEntities) {
-      fail("KFX_METADATA_ENTITY_LIMIT", "KFX metadata has too many entities.");
+      fail("KFX_METADATA_ENTITY_LIMIT", "KFX metadata has too many entities.",
+        limits.maxEntities === KFX_BOOK_DESCRIPTOR_LIMIT ? "book descriptor limit" : undefined);
     }
     const id = view.getUint32(offset, true);
     const type = view.getUint32(offset + 4, true);
+    if ((type === P_METADATA_ENTITY || type === 490) && ++metadataCount > DEFAULT_MAX_ENTITIES) {
+      fail("KFX_METADATA_ENTITY_LIMIT", "Too many KFX metadata records.", "metadata entity limit");
+    }
     const relativeStart = safeU64(view, offset + 8);
     const length = safeU64(view, offset + 16);
     const start = checkedEnd(headerLength, relativeStart, bytes.byteLength, "KFX_METADATA_INVALID_CONTAINER", "entity offset");
@@ -223,7 +247,7 @@ function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly Ent
     }
     const key = `${type}:${id}`;
     if (descriptorKeys.has(key)) {
-      fail("KFX_METADATA_CONFLICT", "KFX metadata contains a duplicate entity descriptor.");
+      fail("KFX_METADATA_CONFLICT", "KFX metadata contains a duplicate entity descriptor.", "duplicate entity");
     }
     descriptorKeys.add(key);
     descriptors.push(Object.freeze({ id, type, start, end }));
@@ -236,7 +260,7 @@ function parseContainer(bytes: Uint8Array, limits: ResolvedLimits): readonly Ent
   const ordered = [...descriptors].sort((left, right) => left.start - right.start || left.end - right.end);
   for (let index = 1; index < ordered.length; index += 1) {
     if (ordered[index]!.start < ordered[index - 1]!.end) {
-      fail("KFX_METADATA_CONFLICT", "KFX entity byte ranges overlap.");
+      fail("KFX_METADATA_CONFLICT", "KFX entity byte ranges overlap.", "overlapping entities");
     }
   }
   return Object.freeze(descriptors);
@@ -372,7 +396,7 @@ class PackedIonReader {
       while (!nested.done) {
         reserveField(this.#budget);
         const key = nested.varUInt();
-        if (values.has(key)) fail("KFX_METADATA_CONFLICT", "PackedIon object contains a duplicate property.");
+        if (values.has(key)) fail("KFX_METADATA_CONFLICT", "PackedIon object contains a duplicate property.", "duplicate property");
         values.set(key, nested.value(depth + 1));
       }
       this.#offset = end;
@@ -441,9 +465,9 @@ function displayAuthor(author: string): string {
   return `${parts[2]} ${parts[1]!.trim()}`;
 }
 
-function oneDistinct(values: readonly string[], label: string): string | undefined {
+function oneDistinct(values: readonly string[], label: ConflictField): string | undefined {
   const distinct = new Map(values.map((value) => [value.toLocaleLowerCase("en-US"), value]));
-  if (distinct.size > 1) fail("KFX_METADATA_CONFLICT", `KFX metadata has conflicting ${label}.`);
+  if (distinct.size > 1) fail("KFX_METADATA_CONFLICT", `KFX metadata has conflicting ${label}.`, `conflicting ${label}`);
   return distinct.values().next().value as string | undefined;
 }
 
@@ -514,7 +538,9 @@ export function parseKindleKfxMetadata(
   }
 
   const title = oneDistinct(titles, "titles");
-  const language = oneDistinct(languages, "languages");
+  // KFX permits multiple languages. Our single-valued display field is
+  // optional and never contributes to identity. Omit it when values differ.
+  const language = new Set(languages.map(value => value.toLowerCase())).size === 1 ? languages[0] : undefined;
   const asin = oneDistinct(asins, "ASIN identifiers") ?? oneDistinct(contentIds, "content identifiers");
   const identifiers: string[] = [];
   if (asin) addUnique(identifiers, `asin:${asin}`, limits.maxIdentifiers, "identifiers");

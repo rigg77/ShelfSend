@@ -193,13 +193,50 @@ function filenameStem(filename: string): string {
   return dot > 0 ? leaf.slice(0, dot) : leaf;
 }
 
-function filenameLooksLikeBook(book: KindleCatalogMatchInput, object: KindleObjectMatchInput): boolean {
+function cleanStem(filename: string): string {
+  return normalizeKindleMetadataWords(filenameStem(filename)
+    .replace(/(?:^|[^a-z0-9])kb-[0-9a-f]{20}(?=$|[^a-z0-9])/giu, " ")
+    .replace(/\d{8}t\d{6}z-[0-9a-f]{6}/giu, " "));
+}
+
+// Ordered for display only. Never put an ID derived from the filename into
+// parsed identifiers, the metadata cache or any strong matching tier.
+export const KFX_FILENAME_HINTS = ["store ID", "title", "source filename", "partial title"] as const;
+export type KfxFilenameHint = typeof KFX_FILENAME_HINTS[number];
+
+export function kfxFilenameHint(book: KindleCatalogMatchInput, object: KindleObjectMatchInput): KfxFilenameHint | undefined {
+  if (!/\.kfx$/iu.test(object.filename) || hasSufficientKindleObjectDistinguishability(object)) return undefined;
+  const words = cleanStem(object.filename).split(" ");
+  const storeIds = words.filter((word) => /^b[0-9a-z]{9}$/u.test(word) && /\d/u.test(word));
+  if (storeIds.length && book.identifiers?.some((id) =>
+    /^(?:(?:mobi-)?asin:|amazon:)?b[a-z0-9]{9}$/iu.test(id.trim())
+    && storeIds.includes(normalizeKindleMetadataIdentifier(id).toLowerCase()))) return "store ID";
+
+  const name = words.filter((word) => !storeIds.includes(word) && word !== "ebok" && word !== "pdoc").join(" ");
+  if (!name || !/\p{L}/u.test(name)) return undefined;
   const title = normalizeKindleMetadataWords(book.title);
   const source = normalizeKindleMetadataWords(filenameStem(book.sourceFilename ?? ""));
-  let candidate = filenameStem(object.filename)
-    .replace(/(?:^|[^a-z0-9])kb-[0-9a-f]{20}(?=$|[^a-z0-9])/giu, " ")
-    .replace(/\d{8}t\d{6}z-[0-9a-f]{6}/giu, " ");
-  candidate = normalizeKindleMetadataWords(candidate);
+  const mainTitle = normalizeKindleMetadataWords(book.title?.split(/[:：]|\s[–—-]\s/u, 1)[0]);
+  const exact = (value: string) => value.length >= 3 && (name === value || book.authors?.some((author) => {
+    const by = normalizeKindleMetadataWords(author);
+    return name === value + " " + by || name === by + " " + value;
+  }));
+  if (exact(title)) return "title";
+  if (exact(source)) return "source filename";
+  // Short names need a whole match, so a sequel won't suggest the first volume.
+  const matches = [title, source, ...(mainTitle.length >= 8 ? [mainTitle] : [])].some((value) =>
+    value.length >= 5 && /\p{L}/u.test(value) && ((" " + name + " ").includes(" " + value + " ")
+      || (name.length >= 12 && name.split(" ").length >= 3 && value.startsWith(name + " "))));
+  return matches ? "partial title" : undefined;
+}
+
+function filenameLooksLikeBook(book: KindleCatalogMatchInput, object: KindleObjectMatchInput): boolean {
+  if (/\.kfx$/iu.test(object.filename) && !hasSufficientKindleObjectDistinguishability(object)) {
+    return kfxFilenameHint(book, object) !== undefined;
+  }
+  const title = normalizeKindleMetadataWords(book.title);
+  const source = normalizeKindleMetadataWords(filenameStem(book.sourceFilename ?? ""));
+  const candidate = cleanStem(object.filename);
   const expected = [title, source].filter((value) => value.length >= 5);
   return expected.some((value) => candidate === value
     || (candidate.length >= 5 && (candidate.includes(value) || value.includes(candidate))));

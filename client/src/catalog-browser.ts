@@ -239,6 +239,12 @@ export interface CatalogMatchEvidenceBreakdown {
 }
 
 export interface CatalogManualMatchCandidate {
+  /** Display only, from the selected profile's match index. */
+  readonly suggestion?: {
+    readonly title: string;
+    readonly authors: readonly string[];
+    readonly basis: import("./kindle/matching").KfxFilenameHint;
+  };
   readonly profileId: string;
   readonly bookId: string;
   readonly reason: string;
@@ -379,6 +385,8 @@ export interface CatalogKindleInventoryItem {
   readonly managed: boolean;
   readonly bookId?: string;
   readonly match: "confirmed" | "possible" | "unmatched";
+  /** A review decision proves presence only, never removal or replacement authority. */
+  readonly manuallyMatched?: boolean;
   /** Exact prior ShelfSend presentation; removable, but never green/current. */
   readonly stalePresentation?: boolean;
   /** Exact live object facts shown in the review surface, never deletion authority. */
@@ -401,6 +409,7 @@ export interface CatalogKindleInventory {
     readonly eligible: number;
     readonly enriched: number;
     readonly kfx?: KindleKfxScanCounts;
+    readonly resolvedByReview?: boolean;
     readonly failed: number;
     readonly skipped: number;
     readonly truncated: boolean;
@@ -5320,6 +5329,7 @@ export class CatalogBrowser {
     for (const item of inventory.items) {
       if (
         !item.bookId
+        || item.manuallyMatched
         || !requestedBookIds.has(item.bookId)
         || (
           item.match !== "confirmed"

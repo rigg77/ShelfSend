@@ -10,6 +10,7 @@ import type { KindleMetadataCache, KindleMetadataCacheEvidence, KindleMetadataCa
 import { filenameKey, filenamesEqual } from "./filenames";
 import type { KindleInventoryObject } from "./inventory";
 import {
+  KFX_BOOK_DESCRIPTOR_LIMIT,
   KindleKfxMetadataError,
   type KindleKfxFormatDetail,
   type KindleKfxMetadataErrorCode,
@@ -504,7 +505,9 @@ export async function readKindleKfxSidecarMetadata(
       if (bytes.byteLength !== book.size) throw new Error("Incomplete KFX read.");
       readBytes += bytes.byteLength;
       stage = "metadata parse";
-      const metadata = parseKindleKfxMetadata(bytes, { ...limits.parser, maxInputBytes: maxBookBytes });
+      const metadata = parseKindleKfxMetadata(bytes, {
+        ...limits.parser, maxInputBytes: maxBookBytes, maxEntities: limits.parser.maxEntities ?? KFX_BOOK_DESCRIPTOR_LIMIT,
+      });
       if (!usable(book, metadata)) {
         stage = "not enough metadata";
         throw new Error("Insufficient embedded KFX metadata.");

@@ -71,6 +71,38 @@ describe("bounded KFX metadata parser", () => {
     expectCode(() => parseKindleKfxMetadata(bounds), "KFX_METADATA_INVALID_CONTAINER");
   });
 
+  it("reports known headers without including payloads or accepting non-CONT files", () => {
+    for (const [offset, magic, reason] of [
+      [0, "\xeaDRMION\xee", "DRMION header"], [0, "PK\x03\x04", "ZIP header"],
+      [60, "BOOKMOBI", "PalmDB header"], [0, "%PDF-", "PDF header"],
+      [0, "\xe0\x01\x00\xea", "standalone Ion header"], [0, "secret", "missing CONT signature"],
+    ] as const) {
+      const bytes = new Uint8Array(80);
+      bytes.set([...magic].map(c => c.charCodeAt(0)), offset);
+      bytes.set(new TextEncoder().encode("CONT"), 12);
+      expect(() => parseKindleKfxMetadata(bytes)).toThrow(expect.objectContaining({
+        code: "KFX_METADATA_INVALID_CONTAINER", detail: reason,
+      }));
+    }
+  });
+
+  it("omits a multi-valued display language without discarding consistent identity", () => {
+    const bytes = kfxContainer([kfxEntity(258, 1, ionObject([
+      [153, ionString("Example")], [222, ionString("Ada Author")],
+      [10, ionList(ionString("en"), ionString("fr"))],
+    ]))]);
+    expect(parseKindleKfxMetadata(bytes)).toEqual({ title: "Example", authors: ["Ada Author"], identifiers: [] });
+  });
+
+  it("retains a separate cap on decoded metadata even for large descriptor tables", () => {
+    const many = (type: number, count: number) =>
+      kfxContainer(Array.from({ length: count }, (_, i) => kfxEntity(type, i + 1, ionObject([]))));
+    expect(() => parseKindleKfxMetadata(many(258, 257), { maxEntities: 8192 }))
+      .toThrow(expect.objectContaining({ detail: "metadata entity limit" }));
+    expect(() => parseKindleKfxMetadata(many(417, 8193), { maxEntities: 8192 }))
+      .toThrow(expect.objectContaining({ detail: "book descriptor limit" }));
+  });
+
   it("enforces input and entity-count limits before decoding", () => {
     const fixture = matchingKfxMetadataFixture();
     expectCode(
@@ -134,6 +166,7 @@ describe("bounded KFX metadata parser", () => {
       kfxEntity(490, 2, ionObject([[491, ionList(ionObject([[258, ionList(metadata("Second"))]]))]])),
     ]);
     expectCode(() => parseKindleKfxMetadata(conflict), "KFX_METADATA_CONFLICT");
+    expect(() => parseKindleKfxMetadata(conflict)).toThrow(expect.objectContaining({ detail: "conflicting titles" }));
   });
 
   it("rejects oversized or unterminated explicit lengths without allocation", () => {

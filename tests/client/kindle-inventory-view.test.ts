@@ -46,6 +46,7 @@ function inventory(items: readonly CatalogKindleInventoryItem[] = ITEMS): Catalo
 function handlers(): AppViewHandlers {
   const noop = () => undefined;
   return {
+    onCatalogManualMatchDecision: vi.fn(async () => undefined),
     onTargetProfileSaved: noop, onEpubSelected: noop, onConvert: noop, onDownloadConverted: noop,
     onConnect: vi.fn(), onDisconnect: vi.fn(), onCatalogDisconnectRequested: vi.fn(), onKindleScanRequested: vi.fn(), onSelfTest: vi.fn(), onSendIntegrated: noop,
     onIntegratedOpenConfirmed: noop, onCleanupInspectionConfirmed: noop, onCopyLog: noop,
@@ -62,6 +63,7 @@ function fakeApi(profiles: readonly CatalogProfile[] = [PROFILE, OTHER_PROFILE])
   };
   return {
     getStatus: vi.fn(async () => ({ available: true, state: "ready", settingsMode: "read-write", database: "ready", cache: "ready" })),
+    getBook: vi.fn(async () => BOOK),
     listProfiles: vi.fn(async () => profiles),
     listRoots: vi.fn(async (profileId: string) => [{ id: "inventory-root", profileId, label: "Home books", path: "/libraries/home", recursive: true, watch: true, enabled: true, status: "watching" }]),
     getFilters: vi.fn(async () => EMPTY_CATALOG_FILTERS),
@@ -106,6 +108,53 @@ afterEach(() => {
 });
 
 describe("standalone Kindle inventory navigation", () => {
+  it("reviews a KFX suggestion on device, only submits explicit choices and never unlocks removal", async () => {
+    const { root, view, callbacks } = await mount();
+    const suggestion = {
+      bookId: BOOK.id, profileId: PROFILE.id, reason: "The filename resembles this book.",
+      suggestion: { title: BOOK.title, authors: BOOK.authors, basis: "title" },
+      evidence: {
+        tier: "filename-similarity", ambiguous: false, candidateCount: 1, inventoryCompleteness: "complete",
+        comparisons: { title: "unavailable", authors: "unavailable", identifiers: "unavailable", filename: "match", size: "unavailable" },
+        strongerProofUnavailable: "No metadata.",
+      },
+    } as const;
+    const present = (confirmed: boolean, completeness: "complete" | "last-seen" = "complete") => {
+      view.setCatalogKindleStatuses(new Map([[BOOK.id, confirmed ? "confirmed" : "possible"]]));
+      view.setCatalogKindleInventory({
+        ...inventory([{
+          id: "mtp-0000000a", filename: "Local_library_book_B012345678.kfx", format: "KFX",
+          size: 7125, managed: false, match: confirmed ? "confirmed" : "possible", manuallyMatched: confirmed,
+          bookId: BOOK.id, candidates: [
+            { ...suggestion, ...(confirmed ? { decision: "same-book" as const } : {}) },
+            { ...suggestion, profileId: OTHER_PROFILE.id, bookId: "unrelated", suggestion: { title: "Hidden suggestion", authors: [], basis: "title" } },
+          ],
+        }]), completeness, matching: { status: "complete", matchedProfiles: 1, failedProfiles: 0 },
+      });
+    };
+    present(false);
+    const panel = await openInventory(root);
+    expect(panel.textContent).toContain("Filename suggestion");
+    expect(panel.textContent).toContain("Local library book · Home Author");
+    expect(panel.textContent).not.toContain("Hidden suggestion");
+    panel.querySelector<HTMLButtonElement>('[data-ui-action="open-match-review"]')!.click();
+    const action = (name: string) => root.querySelector<HTMLButtonElement>('button[data-decision="' + name + '"]');
+    await vi.waitFor(() => expect(action("same-book")?.disabled).toBe(false));
+    expect(callbacks.onCatalogManualMatchDecision).not.toHaveBeenCalled();
+    action("same-book")!.click();
+    await vi.waitFor(() => expect(callbacks.onCatalogManualMatchDecision).toHaveBeenCalledWith({
+      profileId: PROFILE.id, itemId: "mtp-0000000a", bookId: BOOK.id, decision: "same-book",
+    }));
+    present(true);
+    await vi.waitFor(() => expect(action("undo")?.disabled).toBe(false));
+    expect(root.querySelector(".kindle-library-view")?.textContent).toContain("Matched by you");
+    expect(root.querySelector<HTMLButtonElement>('.library-match-review-sheet [data-ui-action="remove-book-from-kindle"]')?.disabled).toBe(true);
+    action("undo")!.click();
+    await vi.waitFor(() => expect(callbacks.onCatalogManualMatchDecision).toHaveBeenLastCalledWith(expect.objectContaining({ decision: "undo" })));
+    present(false, "last-seen");
+    expect(root.querySelector('.kindle-library-view [data-ui-action="open-match-review"]')).toBeNull();
+  });
+
   it("reports KFX coverage separately from other unknown files on a current scan", async () => {
     const { root, view } = await mount();
     view.setCatalogKindleInventory({

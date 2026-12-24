@@ -941,6 +941,117 @@ describe("catalog/Kindle reconciliation", () => {
     expect(result.inventory.truncated).toBe(false);
   });
 
+  async function kfxFixture(extra = 0) {
+    const base = await inventory("other");
+    const entries = [index("one").entries[0]!, {
+      ...index("two").entries[0]!, title: "A New Journey", sourceFilename: "A New Journey.epub",
+    }];
+    const catalog = [{ ...index("one"), entries }];
+    const decisions = createKindleManualMatchDecisionStore({ persistence: null });
+    const options = {
+      deviceLabel: "Kindle", deviceIdentity: { key: "c".repeat(64), stability: "session" as const },
+      manualMatchDecisions: decisions,
+    };
+    const objects = Array.from({ length: extra + 1 }, (_, i) => {
+      const filename = i === 0 ? "Meditations_B012345678_EBOK.kfx" : "Unidentified-" + i + ".kfx";
+      return {
+        ...base.objects[1]!, handle: 100 + i, filename, relativePath: "Books/" + filename,
+        modificationDate: "20261222T104512", title: undefined, authors: undefined, identifiers: undefined,
+        bookMetadataState: "skipped-unsupported-format" as const,
+      };
+    });
+    const snapshot: KindleInventorySnapshot = {
+      ...base, objects, scannedObjectCount: objects.length,
+      bookMetadata: {
+        ...base.bookMetadata!, status: "partial", eligibleObjectCount: objects.length,
+        parsedObjectCount: 0, enrichedObjectCount: 0, attemptedObjectCount: 0, skippedObjectCount: objects.length,
+        truncated: true, truncationReasons: ["unsupported-format"],
+      },
+    };
+    const check = (input = snapshot, opts = options) => reconcileCatalogIndexes(catalog, input, opts);
+    return { catalog, decisions, options, objects, snapshot, check };
+  }
+
+  it("clears only a completely reviewed KFX gap and rechecks the exact live evidence after undo or reconnect", async () => {
+    const { decisions, options, objects, snapshot, check } = await kfxFixture();
+    const first = await check();
+    expect(first.statuses.get("one")).toBe("possible");
+    expect(first.statuses.get("two")).toBe("unknown");
+    expect(first.inventory.items[0]?.candidates?.[0]?.suggestion).toEqual({ title: "Meditations", authors: ["Marcus Aurelius"], basis: "title" });
+    const evidence = [...first.manualMatchEvidence.values()][0]!;
+    expect(await decisions.remember(evidence, "same-book")).toBe(true);
+    const yes = await check();
+    expect(yes.inventory.items[0]).toMatchObject({ manuallyMatched: true, match: "confirmed", bookId: "one" });
+    expect(yes.inventory.items[0]?.title).toBeUndefined();
+    expect(yes.inventory.metadata).toMatchObject({ status: "partial", resolvedByReview: true });
+    expect(yes.statuses.get("two")).toBe("not-on-kindle");
+    expect(yes.statusCountsByProfile.get("profile-a")).toMatchObject({ confirmed: 1, notOnKindle: 1 });
+    const switched = await check(snapshot, { ...options, deviceIdentity: { ...options.deviceIdentity, key: "f".repeat(64) } });
+    expect(switched.statuses.get("two")).toBe("unknown");
+    expect(switched.statuses.get("one")).toBe("possible");
+    for (const patch of [{ size: 321 }, { modificationDate: "20261223T011202" }, { metadataAdjusted: true }]) {
+      const changed = await check({ ...snapshot, objects: [{ ...objects[0]!, ...patch }] });
+      expect(changed.statuses.get("two")).toBe("unknown");
+      expect(changed.statuses.get("one")).toBe("possible");
+    }
+    expect((await check({ ...snapshot, status: "partial" })).statuses.get("one")).toBe("possible");
+    await decisions.forget(evidence);
+    expect((await check()).statuses.get("two")).toBe("unknown");
+    expect(await decisions.remember(evidence, "not-this-book")).toBe(true);
+    expect((await check()).statuses.get("one")).toBe("unknown");
+  });
+
+  it("leaves unrelated sends blocked with even one unidentified file among twenty KFX books", async () => {
+    const { decisions, objects, snapshot, check } = await kfxFixture(19);
+    const evidence = [...(await check()).manualMatchEvidence.values()][0]!;
+    expect(await decisions.remember(evidence, "same-book")).toBe(true);
+    const result = await check();
+    expect(result.inventory.items).toHaveLength(20);
+    expect(result.statuses.get("one")).toBe("confirmed");
+    expect(result.statuses.get("two")).toBe("unknown");
+    const duplicate = await check({ ...snapshot, objects: [objects[0]!, { ...objects[0]!, handle: 300 }] });
+    expect(duplicate.manualMatchEvidence.size).toBe(0);
+    expect(duplicate.statuses.get("one")).toBe("possible");
+  });
+
+  it("puts an exact title ahead of a partial title and holds both choices until reviewed", async () => {
+    const { catalog, check, decisions, objects, snapshot } = await kfxFixture();
+    const title = "Meditations on Travel";
+    catalog[0]!.entries[1] = { ...catalog[0]!.entries[1]!, title };
+    const book = "Meditations_on_Travel_B012345678_EBOK.kfx";
+    const scan = { ...snapshot, objects: [{ ...objects[0]!, filename: book, relativePath: book }] };
+    const first = await check(scan);
+    expect(first.inventory.items[0]?.candidates?.map((c) => c.bookId)).toEqual(["two", "one"]);
+    const [partial, exact] = [...first.manualMatchEvidence.values()];
+    await decisions.remember(exact!, "same-book");
+    expect((await check(scan)).statuses.get("one")).toBe("possible");
+    await decisions.remember(partial!, "not-this-book");
+    expect((await check(scan)).statuses.get("one")).toBe("not-on-kindle");
+  });
+
+  it("does not infer absence from a review without a live timestamp or with other unfinished work", async () => {
+    const { decisions, check, objects, snapshot } = await kfxFixture();
+    for (const input of [
+      { ...snapshot, objects: [{ ...objects[0]!, modificationDate: undefined }] },
+      { ...snapshot, bookMetadata: { ...snapshot.bookMetadata!, failedObjectCount: 1 } },
+      { ...snapshot, issueCount: 1 },
+    ]) {
+      const [choice] = (await check(input)).manualMatchEvidence.values();
+      await decisions.remember(choice!, "same-book");
+      expect((await check(input)).statuses.get("two")).toBe("unknown");
+    }
+  });
+
+  it("keeps competing filenames unresolved and refuses two stored confirmations on one object", async () => {
+    const { catalog, decisions, check } = await kfxFixture();
+    catalog[0]!.entries[1] = { ...catalog[0]!.entries[1]!, title: "Meditations" };
+    const [first, second] = [...(await check()).manualMatchEvidence.values()];
+    await decisions.remember(first!, "same-book");
+    expect((await check()).statuses.get("two")).toBe("possible");
+    await decisions.remember(second!, "same-book");
+    expect([...(await check()).statuses.values()]).toEqual(["possible", "possible"]);
+  });
+
   it("keeps absence unknown when an unmanaged KFX object has no supported metadata parser", async () => {
     const snapshot = await inventory("some-other-book");
     const opaqueKfx = {

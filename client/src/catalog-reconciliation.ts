@@ -1,6 +1,7 @@
 import type {
   CatalogKindleInventory,
   CatalogKindleInventoryItem,
+  CatalogManualMatchCandidate,
   CatalogMatchEvidenceBreakdown,
   CatalogPossibleMatchReview,
 } from "./catalog-browser";
@@ -17,6 +18,8 @@ import {
   hasSufficientKindleObjectDistinguishability,
   isKindleReadableBookFilename,
   kindleInventoryObjectToMatchInput,
+  kfxFilenameHint,
+  KFX_FILENAME_HINTS,
   matchCatalogBookToKindle,
   normalizeManagedFilenameToken,
   type KindleManualMatchDecisionStore,
@@ -152,7 +155,8 @@ function matchEvidenceBreakdown(
       title: comparisonResult(comparisonKey(entry.title), comparisonKey(candidate.title)),
       authors: setComparison(expectedAuthors, candidate.authors, normalizeKindleMetadataWords),
       identifiers: setComparison(entry.identifiers, candidate.identifiers, normalizeKindleMetadataIdentifier),
-      filename: filenameComparison(entry.sourceFilename, entry.title, candidate.filename),
+      filename: evidence === "filename-similarity" ? "match"
+        : filenameComparison(entry.sourceFilename, entry.title, candidate.filename),
       size,
     },
     strongerProofUnavailable: strongerProofUnavailable(evidence, inventoryStatus),
@@ -249,18 +253,21 @@ export async function reconcileCatalogIndexes(
   const confirmedClaims = new Map<number, Set<string>>();
   const possibleClaims = new Map<string, Set<number>>();
   const stalePresentationClaims = new Map<number, Set<string>>();
-  const candidateReviews = new Map<number, Array<{
-    readonly profileId: string;
-    readonly bookId: string;
-    readonly reason: string;
-    readonly evidence: CatalogMatchEvidenceBreakdown;
-    readonly decision?: "same-book" | "not-this-book";
-  }>>();
+  const candidateReviews = new Map<number, CatalogManualMatchCandidate[]>();
+  const manualClaims = new Map<number, Set<string>>();
+  const absentBooks = new Set<string>();
   const possibleMatchReviews = new Map<string, CatalogPossibleMatchReview>();
   const profileByBookId = new Map<string, string>();
   const preferredPresentationBooks = new Set<string>();
   const manualMatchEvidence = new Map<string, KindleManualMatchEvidence>();
   const fileByHandle = new Map(files.map((object) => [object.handle, object] as const));
+
+  const seenPaths = new Set<string>();
+  const duplicatePaths = new Set<string>();
+  for (const file of files) {
+    if (seenPaths.has(file.relativePath)) duplicatePaths.add(file.relativePath);
+    seenPaths.add(file.relativePath);
+  }
 
   for (const index of indexes) {
     for (const entry of index.entries) {
@@ -318,8 +325,10 @@ export async function reconcileCatalogIndexes(
         for (const candidate of match.candidates) {
           const object = fileByHandle.get(candidate.handle);
           let decision: "same-book" | "not-this-book" | undefined;
+          let suggestion: CatalogManualMatchCandidate["suggestion"];
           if (snapshot.status === "complete"
             && object?.metadataAdjusted === false
+            && !duplicatePaths.has(object.relativePath)
             && options.deviceIdentity
             && options.manualMatchDecisions) {
             const evidence: KindleManualMatchEvidence = {
@@ -342,11 +351,16 @@ export async function reconcileCatalogIndexes(
               evidence,
             );
             decision = (await options.manualMatchDecisions.lookup(evidence))?.decision;
+            if (match.evidence === "filename-similarity") {
+              const basis = kfxFilenameHint(entry, candidate);
+              if (basis) suggestion = { title: entry.title, authors: entry.authors, basis };
+            }
           }
           const reviews = candidateReviews.get(candidate.handle) ?? [];
           reviews.push({
             profileId: index.profileId,
             bookId: entry.bookId,
+            ...(suggestion ? { suggestion } : {}),
             reason: manualMatchReason(match.evidence),
             evidence: matchEvidenceBreakdown(
               entry,
@@ -373,6 +387,10 @@ export async function reconcileCatalogIndexes(
           && confirmedByUser.length === 1
           && confirmedByUser[0]?.candidate.handle === effectiveCandidates[0]?.handle) {
           effectiveMatchStatus = "confirmed";
+          const handle = effectiveCandidates[0]!.handle;
+          const claims = manualClaims.get(handle) ?? new Set<string>();
+          claims.add(entry.bookId);
+          manualClaims.set(handle, claims);
         }
       }
       const status: CatalogKindleStatus = effectiveMatchStatus === "absent"
@@ -395,7 +413,10 @@ export async function reconcileCatalogIndexes(
           ),
         });
       }
-      if (effectiveMatchStatus === "absent") continue;
+      if (effectiveMatchStatus === "absent") {
+        absentBooks.add(entry.bookId);
+        continue;
+      }
       if (effectiveMatchStatus === "possible" && effectiveCandidates.length > 0) {
         possibleClaims.set(entry.bookId, new Set(effectiveCandidates.map((candidate) => candidate.handle)));
       }
@@ -411,6 +432,25 @@ export async function reconcileCatalogIndexes(
         ));
       }
     }
+  }
+
+  for (const reviews of candidateReviews.values()) {
+    const rank = ({ suggestion }: CatalogManualMatchCandidate) => suggestion
+      ? KFX_FILENAME_HINTS.indexOf(suggestion.basis) : -1;
+    reviews.sort((left, right) => rank(left) - rank(right));
+  }
+
+  // No preference or sort order can arbitrate conflicting manual choices.
+  // Leave all such claims for review and prefer independent strong evidence.
+  for (const [handle, choices] of manualClaims) {
+    const claims = confirmedClaims.get(handle)!;
+    if (claims.size === 1) continue;
+    for (const id of choices) {
+      statuses.set(id, "possible");
+      claims.delete(id);
+    }
+    manualClaims.delete(handle);
+    if (!claims.size) associations.set(handle, { bookId: [...choices][0]!, status: "possible" });
   }
 
   // Calibre resolves indistinguishable active-library records to one stable
@@ -444,7 +484,7 @@ export async function reconcileCatalogIndexes(
     if (statuses.get(bookId) !== "possible" || handles.size === 0) continue;
     const allAllocatedElsewhere = [...handles].every((handle) => {
       const association = associations.get(handle);
-      return association?.status === "confirmed" && association.bookId !== bookId;
+      return association?.status === "confirmed" && !manualClaims.has(handle) && association.bookId !== bookId;
     });
     if (allAllocatedElsewhere) {
       statuses.set(bookId, metadataCanProveAbsence ? "not-on-kindle" : "unknown");
@@ -489,6 +529,27 @@ export async function reconcileCatalogIndexes(
     }
   }
 
+  // Only complete, profile-local human identification of every remaining
+  // unknown KFX can close the absence gap. A rejection, filename, incomplete
+  // hierarchy or aggregate scan counter alone is never sufficient.
+  const metadata = snapshot.bookMetadata;
+  const unknownObjects = objects.filter((object) => !hasSufficientKindleObjectDistinguishability(object));
+  const resolvedByReview = indexes.length === 1 && snapshot.status === "complete" && snapshot.issueCount === 0
+    && metadata?.status === "partial" && metadata.eligibleObjectCount === objects.length
+    && metadata.failedObjectCount === 0 && metadata.truncationReasons.every((reason) => reason === "unsupported-format")
+    && unknownObjects.length > 0 && unknownObjects.length === metadata.skippedObjectCount + metadata.indistinguishableObjectCount
+    && unknownObjects.every(({ handle, filename }) => {
+      const file = fileByHandle.get(handle);
+      const claim = associations.get(handle);
+      return /\.kfx$/iu.test(filename) && file?.modificationDate !== undefined && file.size > 0
+        && claim?.status === "confirmed" && manualClaims.get(handle)?.has(claim.bookId)
+        && candidateReviews.get(handle)?.every((review) => review.bookId === claim.bookId
+          ? review.decision === "same-book" : review.decision === "not-this-book");
+    });
+  if (resolvedByReview) {
+    for (const id of absentBooks) if (statuses.get(id) === "unknown") statuses.set(id, "not-on-kindle");
+  }
+
   for (const index of indexes) {
     const counts = {
       confirmed: 0,
@@ -528,6 +589,7 @@ export async function reconcileCatalogIndexes(
       ...(candidateReviews.has(object.handle) ? { candidates: candidateReviews.get(object.handle) } : {}),
       ...(association === undefined ? {} : { bookId: association.bookId }),
       match: association?.status ?? "unmatched",
+      ...(association && manualClaims.get(object.handle)?.has(association.bookId) ? { manuallyMatched: true } : {}),
       ...(association?.stalePresentation === true ? { stalePresentation: true } : {}),
     };
   });
@@ -547,6 +609,7 @@ export async function reconcileCatalogIndexes(
       ...(snapshot.bookMetadata === undefined ? {} : {
         metadata: {
           status: snapshot.bookMetadata.status,
+          ...(resolvedByReview ? { resolvedByReview: true } : {}),
           eligible: snapshot.bookMetadata.eligibleObjectCount,
           enriched: snapshot.bookMetadata.enrichedObjectCount,
           ...(snapshot.bookMetadata.kfx ? { kfx: snapshot.bookMetadata.kfx } : {}),

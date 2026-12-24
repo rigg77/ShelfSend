@@ -727,6 +727,7 @@ async function managedUpdateHarness(
 afterEach(() => {
   document.body.innerHTML = "";
   window.localStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 describe("AppController active write recovery display", () => {
@@ -969,6 +970,53 @@ describe("AppController local conversion flow", () => {
       device: { kind: "ready" },
       selfTest: { kind: "passed", byteLength: 1037 },
     });
+  });
+
+  it("reviews a KFX filename through the connected controller and retires the decision after a file change", async () => {
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    const app = harness(true);
+    Object.assign(app.connection, { identityKey: "a".repeat(64) });
+    const filename = "Book_B012345678_EBOK.kfx";
+    const file = {
+      handle: 41, storageId: 0x10001, parentHandle: 0x37, objectFormat: 0xb00a,
+      protectionStatus: 0, associationType: 0, size: 8500, filename, relativePath: filename,
+      depth: 1, kind: "file" as const, metadataAdjusted: false, modificationDate: "20261222T141532",
+      bookMetadataState: "skipped-unsupported-format" as const,
+    };
+    const base = completeKindleInventory([file]);
+    const scan: KindleInventorySnapshot = {
+      ...base, bookMetadata: {
+        ...base.bookMetadata!, attemptedObjectCount: 0, parsedObjectCount: 0, enrichedObjectCount: 0,
+        skippedObjectCount: 1, status: "partial", truncated: true, truncationReasons: ["unsupported-format"],
+      },
+    };
+    vi.mocked(app.connection.refreshInventory).mockResolvedValue(scan);
+    await vi.waitFor(() => expect(app.root.querySelector('[data-book-id="book-1"]')).not.toBeNull());
+    await app.controller.connect("catalog");
+    const item = () => app.controller.latestCatalogInventory?.items[0];
+    expect(item()?.match).toBe("possible");
+    app.root.querySelector<HTMLButtonElement>('.library-nav [data-ui-view="on-kindle"]')!.click();
+    const button = (selector: string) => app.root.querySelector<HTMLButtonElement>(selector);
+    const review = '.kindle-library-view [data-ui-action="open-match-review"]';
+    await vi.waitFor(() => expect(button(review)).not.toBeNull());
+    button(review)!.click();
+    await vi.waitFor(() => expect(button('button[data-decision="same-book"]')?.disabled).toBe(false));
+    button('button[data-decision="same-book"]')!.click();
+    await vi.waitFor(() => expect(item()).toMatchObject({ match: "confirmed", manuallyMatched: true }));
+    await vi.waitFor(() => expect(button('button[data-decision="undo"]')?.disabled).toBe(false));
+    await expect(app.controller.removeCatalogBooks({ profileId: app.book.profileId, targets: [{
+      itemId: item()!.id, bookId: app.book.id, title: app.book.title, filename, size: file.size,
+    }] })).rejects.toThrow(/no longer an exact removable match/u);
+    await app.controller.refreshKindleInventory();
+    expect(item()?.manuallyMatched).toBe(true);
+    vi.mocked(app.connection.refreshInventory).mockResolvedValueOnce({ ...scan, objects: [{ ...file, size: file.size + 1 }] });
+    await app.controller.refreshKindleInventory();
+    expect(item()?.match).toBe("possible");
+    expect(item()?.manuallyMatched).toBeUndefined();
+    expect(app.connection.removeBooksAndRefreshInventory).not.toHaveBeenCalled();
+    expect(app.connection.sendAzW3AndRefreshInventory).not.toHaveBeenCalled();
+    expect(app.catalogApi.getBookSource).not.toHaveBeenCalled();
+    await app.controller.disconnect();
   });
 
   it("continues on the same USB connection without a chooser, another test write or any transfer", async () => {

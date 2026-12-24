@@ -358,6 +358,29 @@ describe("Kindle inventory matching", () => {
     });
   });
 
+  it.each([
+    ["Dune", "Dune_B012345678_EBOK.kfx"],
+    ["Dune", "Frank_Herbert-Dune.kfx"],
+    ["Été à Paris", "Ete_a_Paris [B012345678].KFX"],
+    ["The Green Orchard: A Novel", "The_Green_Orchard_EBOK.kfx"],
+    ["The Story of a Long Journey", "The_Story_of_a_Long_B012345678.kfx"],
+    ["Different Title", "B012345678_EBOK.kfx"],
+  ])("only proposes a review for %s from %s", (title, filename) => {
+    const file = object(15, { filename });
+    const result = matchCatalogBookToKindle({
+      title, authors: ["Frank Herbert"], identifiers: title === "Different Title" ? ["mobi-asin:B012345678"] : [],
+    }, [file], "complete", "partial");
+    expect(result).toMatchObject({ status: "possible", evidence: "filename-similarity", candidates: [file] });
+    expect(hasSufficientKindleObjectDistinguishability(file)).toBe(false);
+  });
+
+  it.each(["Dune_Messiah.kfx", "Dunes.kfx", "B0123456780_EBOK.kfx", "B012345679.kfx", "PDOC.kfx", "123456.kfx"])(
+    "does not assign unrelated titles, fragments or IDs from %s", (filename) => {
+      expect(matchCatalogBookToKindle({ title: "Dune", identifiers: ["asin:B012345678"] },
+        [object(15, { filename })], "complete", "partial").status).toBe("absent");
+    },
+  );
+
   it("uses filename similarity only as possible evidence", () => {
     const result = matchCatalogBookToKindle({
       title: BOOK.title,
